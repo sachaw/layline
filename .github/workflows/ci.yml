@@ -1,9 +1,13 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,12 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy, rustfmt
-          targets: thumbv7em-none-eabihf
+          target: thumbv7em-none-eabihf
+          cache: false
+          rustflags: ""
+      - uses: kunobi-ninja/kache-action@v1
       - uses: taiki-e/install-action@cargo-hack
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo hack clippy --workspace --each-feature --all-targets
       - run: cargo hack check --workspace --feature-powerset --no-dev-deps
@@ -43,7 +49,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache: false
+          rustflags: ""
       - id: auth
         uses: rust-lang/crates-io-auth-action@v1
       - uses: katyo/publish-crates@v2
