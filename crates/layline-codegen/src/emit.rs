@@ -104,7 +104,7 @@ impl Module {
 ///
 /// Every type an item holds is an item of the package or one of its [`externs`](Self::externs).
 /// From that the generator works out what the caller would otherwise declare or silence: which
-/// types derive `Eq`, which messages are boxed, and which names a module imports.
+/// types derive `Eq`, which values are boxed, and which names a module imports.
 ///
 /// ```
 /// use layline_codegen::emit::{Caps, Extern, Module, Package};
@@ -216,13 +216,21 @@ fn emit(
         .map(|(_, module)| {
             let mut module = module.clone();
             let (caps, boxed) = (&facts.caps[first..], &facts.boxed[first..]);
+            let large = &facts.large[first..];
             let names = facts.names[first..].iter().take(module.items.len());
             let names = names.fold(Names::default(), |all, item| all.join(*item));
             first += module.items.len();
-            for (item, boxed) in module.items.iter_mut().zip(boxed) {
+            for ((item, boxed), large) in module.items.iter_mut().zip(boxed).zip(large) {
                 for (kind, indirect) in resolve::messages(item).into_iter().zip(boxed) {
                     if let Kind::Msg { boxed, .. } = kind {
                         *boxed = *indirect;
+                    }
+                }
+                let Item::Choice(choice) = item else { continue };
+                for (arm, field) in large {
+                    match choice.arms.get_mut(*arm) {
+                        Some(arm) => arm.boxed.push(field.clone()),
+                        None => choice.other_boxed = true,
                     }
                 }
             }
@@ -348,8 +356,8 @@ mod tests {
     use super::*;
     use crate::walk::message_parts;
     use crate::{
-        Arm, ChoiceDef, Collection, Count, CoverTo, Coverage, Discriminant, Endian, Expr, Field,
-        Kind, MessageDef, Presence, Scalar, Segment,
+        Arm, ChoiceDef, Collection, Container, Count, CoverTo, Coverage, Discriminant, Endian,
+        Expr, Field, Kind, LayoutDef, MessageDef, Presence, Scalar, Segment,
     };
 
     fn emit_module(module: &Module) -> Result<String, Error> {
@@ -431,10 +439,30 @@ mod tests {
             let held = Kind::Msg { ty: ty.into(), boxed: false, with: Vec::new() };
             Arm::new(value, ty, vec![Segment::value("value", held)])
         };
-        let arms = ChoiceDef::new("Body", vec![arm(1, "Small"), arm(2, "Large")]);
-        let module = Module::new(vec![Item::Choice(arms), block("Small", 32), block("Large", 33)]);
+        // A layout packs its fields, so one of 32 single bytes is no larger than 32.
+        let layout = |name: &str, bytes: usize| {
+            let fields = (0..bytes).map(|at| Field::new(&format!("f{at}"), Kind::bytes(1)));
+            let container = Container::Bytes { bytes, endian: Endian::Le };
+            Item::Layout(LayoutDef::new(name, container, fields.collect()))
+        };
+        let nested = |value, ty: &str, bytes| {
+            let held = Kind::Nested { ty: ty.into(), bytes };
+            Arm::new(value, ty, vec![Segment::block(vec![Field::new("value", held)])])
+        };
+        let arms = ChoiceDef::new(
+            "Body",
+            vec![arm(1, "Small"), arm(2, "Large"), nested(3, "Narrow", 32), nested(4, "Wide", 33)],
+        );
+        let module = Module::new(vec![
+            Item::Choice(arms),
+            block("Small", 32),
+            block("Large", 33),
+            layout("Narrow", 32),
+            layout("Wide", 33),
+        ]);
         let out = emit_module(&module).expect("it emits");
         assert!(out.contains("Small(Small)") && out.contains("Large(Box<Large>)"), "{out}");
+        assert!(out.contains("Narrow(Narrow)") && out.contains("Wide(Box<Wide>)"), "{out}");
         assert!(out.contains("use ::layline::__private::Box;"), "only what is named:\n{out}");
     }
 
@@ -468,6 +496,7 @@ mod tests {
                     ],
                     other: None,
                     other_bytes: None,
+                    other_boxed: false,
                     doc: None,
                     derives: Vec::new(),
                 }),
@@ -566,6 +595,7 @@ mod tests {
                 ],
                 other: None,
                 other_bytes: None,
+                other_boxed: false,
                 doc: None,
                 derives: Vec::new(),
             })],
@@ -745,6 +775,7 @@ mod tests {
                     )],
                     other: Some("Unknown".into()),
                     other_bytes: None,
+                    other_boxed: false,
                     doc: None,
                     derives: Vec::new(),
                 }),

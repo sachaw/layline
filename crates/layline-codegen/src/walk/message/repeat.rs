@@ -174,6 +174,7 @@ impl Walk<'_> {
             _ => (quote!(#vec<#elem_ty>), quote!(#coll_ident)),
         };
         let d = doc_attr(doc);
+        let within = when.is_some().then(|| coll_ty.clone());
         let (coll_ty, coll_val, inner_val) = match when {
             Some(_) => {
                 let option = root.prelude().option;
@@ -182,7 +183,7 @@ impl Walk<'_> {
             None => (coll_ty, coll_val.clone(), coll_val),
         };
         self.public_fields.extend(quote! { #d pub #coll_ident: #coll_ty, });
-        self.binds.push(Bind { name: coll_ident.clone(), ty: coll_ty, value: coll_val });
+        self.binds.push(Bind { name: coll_ident.clone(), ty: coll_ty, value: coll_val, within });
 
         let ctx = self.with_ctx(element, coll, own)?;
         let step = element_step(element, (coll, owner), ctx.as_ref(), root)?;
@@ -533,6 +534,7 @@ impl Walk<'_> {
             name: coll_ident.clone(),
             ty: coll_ty.clone(),
             value: quote!(#coll_ident),
+            within: None,
         });
 
         let prefix = Prefix::of_count(count);

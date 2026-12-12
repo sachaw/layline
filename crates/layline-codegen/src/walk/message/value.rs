@@ -317,7 +317,7 @@ impl Walk<'_> {
         item.hold(super::refuse::held_refusal(kind, self.owner, self.root));
         let d = doc_attr(doc);
         self.public_fields.extend(quote! { #d pub #ident: #ty, });
-        self.binds.push(Bind { name: ident.clone(), ty, value: quote!(#ident) });
+        self.binds.push(Bind { name: ident.clone(), ty, value: quote!(#ident), within: None });
         if let Kind::Text { len, .. } = kind
             && let Some(p) = Prefix::of_len(len)
         {

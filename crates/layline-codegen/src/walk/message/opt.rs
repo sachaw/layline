@@ -35,7 +35,12 @@ impl Walk<'_> {
         let ty = kind_ty(&f.kind, root);
         let opt_ty = quote!(#option<#ty>);
         self.public_fields.extend(emit_message_field(f, true, root, &self.skip));
-        self.binds.push(Bind { name: ident.clone(), ty: opt_ty, value: quote!(#ident) });
+        self.binds.push(Bind {
+            name: ident.clone(),
+            ty: opt_ty,
+            value: quote!(#ident),
+            within: Some(ty.clone()),
+        });
 
         let present = match when {
             Presence::Remaining => {
@@ -133,6 +138,7 @@ impl Walk<'_> {
             name: ident.clone(),
             ty: quote!(#root::Stated<#ty>),
             value: quote!(#ident),
+            within: None,
         });
         let bits = f.kind.width();
         if bits == 0 || !bits.is_multiple_of(8) {

@@ -6,10 +6,12 @@ use super::Module;
 use quote::ToTokens;
 
 use crate::model::split_ref;
-use crate::{Collection, Derive, DispatchDef, Error, Field, Invalid, Item, Kind, Scalar, Segment};
+use crate::{
+    ChoiceDef, Collection, Derive, DispatchDef, Error, Field, Invalid, Item, Kind, Scalar, Segment,
+};
 
-/// The largest payload, in bytes, a choice arm holds inline. A larger one is boxed, so the arms
-/// of a catalogue stay within a few words of each other.
+/// The largest value, in bytes, a choice arm holds inline. A larger one is boxed, whatever its
+/// kind, so the arms of a choice stay within a few words of each other.
 pub const INLINE_ARM_MAX: usize = 32;
 
 /// The traits a type can derive.
@@ -114,11 +116,12 @@ enum TyRef<'m> {
 }
 
 /// One value an item holds.
-struct Held {
+struct Held<'m> {
+    name: &'m str,
     ty: Ty,
     collection: Option<Collection>,
     optional: bool,
-    /// The choice arm that holds it, where a large message is boxed.
+    /// The arm that holds it.
     arm: Option<usize>,
     /// The message's place among the item's [`messages`], if it is one.
     message: Option<usize>,
@@ -145,8 +148,10 @@ pub(super) struct World<'m> {
 /// What the world knows of each item, in the world's order.
 pub(super) struct Facts {
     pub(super) caps: Vec<Caps>,
-    /// Whether each message an item holds is boxed, in [`messages`] order.
+    /// Whether each message an item holds is boxed for want of a size, in [`messages`] order.
     pub(super) boxed: Vec<Vec<bool>>,
+    /// The values a choice boxes as too large for an arm, each by its arm and field.
+    pub(super) large: Vec<Vec<(usize, String)>>,
     pub(super) names: Vec<Names>,
 }
 
@@ -227,17 +232,19 @@ fn held_kind(kind: &Kind, stated: bool) -> Ty {
 }
 
 /// Everything `item` holds.
-fn held(item: &Item) -> Vec<Held> {
-    let plain = |ty| Held { ty, collection: None, optional: false, arm: None, message: None };
+fn held<'m>(item: &'m Item) -> Vec<Held<'m>> {
+    let plain =
+        |name, ty| Held { name, ty, collection: None, optional: false, arm: None, message: None };
     let mut out = Vec::new();
     let mut message = 0;
-    let mut hold = |kind: &Kind,
+    let mut hold = |(name, kind): (&'m str, &Kind),
                     stated: bool,
                     collection: Option<Collection>,
                     optional: bool,
                     arm: Option<usize>| {
         let is_message = matches!(kind, Kind::Msg { .. });
         let held = Held {
+            name,
             ty: held_kind(kind, stated),
             collection,
             optional,
@@ -253,53 +260,61 @@ fn held(item: &Item) -> Vec<Held> {
         for segment in segments {
             match segment {
                 Segment::Block(fields) => {
-                    out.extend(fields.iter().map(|f| hold(&f.kind, f.stated, None, false, arm)));
+                    out.extend(
+                        fields.iter().map(|f| hold((&f.name, &f.kind), f.stated, None, false, arm)),
+                    );
                 }
-                Segment::Value { kind, .. } => out.push(hold(kind, false, None, false, arm)),
-                Segment::Placed { kind, absent, .. } => {
-                    out.push(hold(kind, false, None, absent.is_some(), arm));
+                Segment::Value { name, kind, .. } => {
+                    out.push(hold((name, kind), false, None, false, arm));
                 }
-                Segment::Repeat { element, collection, when, .. } => out.push(match collection {
-                    Collection::Borrowed | Collection::BorrowedArray => {
-                        Held { arm, ..plain(Ty::Bytes) }
-                    }
-                    _ => hold(element, false, Some(*collection), when.is_some(), arm),
-                }),
+                Segment::Placed { name, kind, absent, .. } => {
+                    out.push(hold((name, kind), false, None, absent.is_some(), arm));
+                }
+                Segment::Repeat { name, element, collection, when, .. } => {
+                    out.push(match collection {
+                        Collection::Borrowed | Collection::BorrowedArray => {
+                            Held { arm, ..plain(name, Ty::Bytes) }
+                        }
+                        _ => hold((name, element), false, Some(*collection), when.is_some(), arm),
+                    });
+                }
                 Segment::Opt { field, .. } => {
-                    out.push(hold(&field.kind, field.stated, None, !field.stated, arm));
+                    let of = (field.name.as_str(), &field.kind);
+                    out.push(hold(of, field.stated, None, !field.stated, arm));
                 }
-                Segment::Switch { choice, .. } => {
-                    out.push(Held { arm, ..plain(Ty::Path(choice.clone(), 1)) });
+                Segment::Switch { name, choice, .. } => {
+                    out.push(Held { arm, ..plain(name, Ty::Path(choice.clone(), 1)) });
                 }
-                Segment::Checksum { repr, .. } => {
-                    out.push(Held { arm, ..plain(Ty::Scalar(*repr, 1)) });
+                Segment::Checksum { name, repr, .. } => {
+                    out.push(Held { arm, ..plain(name, Ty::Scalar(*repr, 1)) });
                 }
                 Segment::Valid { .. } => {}
             }
         }
     }
     match item {
-        Item::Enum(e) => out.push(plain(Ty::Scalar(e.repr, 2))),
-        Item::Layout(l) => out.extend(l.fields.iter().map(|f| plain(held_kind(&f.kind, false)))),
-        Item::Choice(c) if c.other.is_some() => out.push(Held {
-            collection: c.other_bytes.is_none().then_some(Collection::Vec),
-            arm: Some(c.arms.len()),
-            ..plain(Ty::Scalar(Scalar::U(8), c.other_bytes.unwrap_or(1)))
+        Item::Enum(e) => out.push(plain(&e.name, Ty::Scalar(e.repr, 2))),
+        Item::Layout(l) => {
+            out.extend(l.fields.iter().map(|f| plain(&f.name, held_kind(&f.kind, false))));
+        }
+        Item::Choice(ChoiceDef { arms, other: Some(other), other_bytes, .. }) => out.push(Held {
+            collection: other_bytes.is_none().then_some(Collection::Vec),
+            arm: Some(arms.len()),
+            ..plain(other, Ty::Scalar(Scalar::U(8), other_bytes.unwrap_or(1)))
         }),
         Item::Dispatch(DispatchDef { arms, id, other_body, .. }) => {
-            out.extend(
-                arms.iter()
-                    .enumerate()
-                    .map(|(at, arm)| Held { arm: Some(at), ..plain(Ty::Path(arm.ty.clone(), 1)) }),
-            );
+            out.extend(arms.iter().enumerate().map(|(at, arm)| Held {
+                arm: Some(at),
+                ..plain(&arm.name, Ty::Path(arm.ty.clone(), 1))
+            }));
             let other = Some(arms.len());
-            out.push(Held { arm: other, ..plain(Ty::Scalar(*id, 1)) });
+            out.push(Held { arm: other, ..plain("id", Ty::Scalar(*id, 1)) });
             out.push(match other_body {
-                Some(_) => Held { arm: other, ..plain(Ty::Bytes) },
+                Some(_) => Held { arm: other, ..plain("body", Ty::Bytes) },
                 None => Held {
                     collection: Some(Collection::Vec),
                     arm: other,
-                    ..plain(Ty::Scalar(Scalar::U(8), 1))
+                    ..plain("body", Ty::Scalar(Scalar::U(8), 1))
                 },
             });
         }
@@ -320,6 +335,11 @@ fn scalar_bytes(s: Scalar) -> usize {
 }
 
 const WORD: usize = 8;
+
+/// An upper bound on the alignment of a type `bytes` long, which divides its size.
+fn align_bound(bytes: usize) -> usize {
+    1 << bytes.max(1).trailing_zeros().min(4)
+}
 
 impl<'m> World<'m> {
     pub(super) fn new(
@@ -387,13 +407,14 @@ impl<'m> World<'m> {
 
     /// An upper bound on the size in memory of item `at`, or `None` where it is not known: the
     /// item is on the path being measured, or holds a type of unknown size. Measuring decides
-    /// which of the messages the item holds are boxed.
+    /// what the item boxes: a message of unknown size as `boxed`, in [`messages`] order, and a
+    /// value too large for a choice arm as `large`, in [`held`] order.
     fn size(
         &self,
         at: usize,
         sizes: &mut [Option<Option<usize>>],
         open: &mut Vec<usize>,
-        boxed: &mut [Vec<bool>],
+        (boxed, large): (&mut [Vec<bool>], &mut [Vec<bool>]),
     ) -> Result<Option<usize>, Error> {
         if let Some(known) = sizes[at] {
             return Ok(known);
@@ -403,16 +424,23 @@ impl<'m> World<'m> {
         }
         open.push(at);
         let (module, owner) = self.owner(at);
+        let item = self.items[at].1;
+        // The fields of a fixed type pack, and any other value takes whole words.
+        let packed = matches!(item, Item::Enum(_) | Item::Layout(_));
+        let in_choice = matches!(item, Item::Choice(_));
+        let mut align = 1;
         // One total for a struct, and one for each arm of an enum.
         let mut totals: Vec<Option<usize>> = vec![Some(0)];
-        for h in held(self.items[at].1) {
+        for (k, h) in held(item).into_iter().enumerate() {
             let inner = match &h.ty {
                 Ty::Scalar(s, n) => Some(scalar_bytes(*s) * n),
                 Ty::Stated(s) => Some(scalar_bytes(*s)),
                 Ty::Text => Some(3 * WORD),
                 Ty::Bytes => Some(2 * WORD),
                 Ty::Path(path, n) => match self.resolve(path, module, owner)? {
-                    TyRef::Def(to) => self.size(to, sizes, open, boxed)?.map(|bytes| bytes * n),
+                    TyRef::Def(to) => {
+                        self.size(to, sizes, open, (boxed, large))?.map(|bytes| bytes * n)
+                    }
                     TyRef::Extern(e) => e.inline_bytes.map(|bytes| bytes * n),
                     TyRef::Runtime => Some(WORD * n),
                     TyRef::Opaque => None,
@@ -420,27 +448,37 @@ impl<'m> World<'m> {
             };
             let inner = match h.message {
                 Some(i) if h.collection.is_none() => {
-                    let large = h.arm.is_some() && inner.is_some_and(|b| b > INLINE_ARM_MAX);
-                    boxed[at][i] = inner.is_none() || large;
+                    boxed[at][i] = inner.is_none();
                     if boxed[at][i] { Some(WORD) } else { inner }
                 }
                 _ => inner,
             };
             let bytes = if h.collection.is_some() { Some(3 * WORD) } else { inner };
-            let slot = bytes.map(|b| b.next_multiple_of(WORD) + if h.optional { WORD } else { 0 });
+            let slot = if packed {
+                align = align.max(match h.ty {
+                    Ty::Scalar(s, _) | Ty::Stated(s) => scalar_bytes(s),
+                    _ => bytes.map_or(1, align_bound),
+                });
+                bytes
+            } else {
+                // A box holds the value itself, inside an `Option` of it.
+                large[at][k] = in_choice && bytes.is_some_and(|bytes| bytes > INLINE_ARM_MAX);
+                let bytes = if large[at][k] { Some(WORD) } else { bytes };
+                bytes.map(|b| b.next_multiple_of(WORD) + if h.optional { WORD } else { 0 })
+            };
             let group = h.arm.unwrap_or(0);
             totals.resize(totals.len().max(group + 1), Some(0));
             totals[group] = totals[group].zip(slot).map(|(a, b)| a + b);
         }
         open.pop();
-        let tag = match self.items[at].1 {
+        let tag = match item {
             Item::Choice(_) | Item::Dispatch(_) => WORD,
             _ => 0,
         };
         let bound = totals
             .into_iter()
             .try_fold(0, |most, total| total.map(|total| most.max(total)))
-            .map(|widest| widest + tag);
+            .map(|widest| widest.next_multiple_of(align) + tag);
         // A size cut short by an item still being measured is not the item's own.
         if bound.is_some() || open.is_empty() {
             sizes[at] = Some(bound);
@@ -448,9 +486,14 @@ impl<'m> World<'m> {
         Ok(bound)
     }
 
-    fn caps_of(&self, at: usize, caps: &[Caps], boxed: &[Vec<bool>]) -> Result<Caps, Error> {
+    fn caps_of(
+        &self,
+        at: usize,
+        caps: &[Caps],
+        (boxed, large): (&[Vec<bool>], &[Vec<bool>]),
+    ) -> Result<Caps, Error> {
         let (module, owner) = self.owner(at);
-        held(self.items[at].1).iter().try_fold(Caps::ALL, |all, h| {
+        held(self.items[at].1).iter().zip(&large[at]).try_fold(Caps::ALL, |all, (h, large)| {
             let own = match &h.ty {
                 Ty::Scalar(s, _) => scalar_caps(*s),
                 Ty::Stated(s) => Caps { copy: scalar_caps(*s).copy, ..Caps::ALL },
@@ -463,17 +506,19 @@ impl<'m> World<'m> {
                     TyRef::Opaque => Caps::NONE,
                 },
             };
-            let indirect = h.collection.is_some() || h.message.is_some_and(|i| boxed[at][i]);
+            let indirect =
+                h.collection.is_some() || h.message.is_some_and(|i| boxed[at][i]) || *large;
             Ok(all.meet(if indirect { own.owned() } else { own }))
         })
     }
 
     /// The allocating types item `at` holds. A boxed slice is collected in a `Vec`.
-    fn names_of(&self, at: usize, boxed: &[Vec<bool>]) -> Names {
-        held(self.items[at].1).iter().fold(Names::default(), |names, h| {
+    fn names_of(&self, at: usize, (boxed, large): (&[Vec<bool>], &[Vec<bool>])) -> Names {
+        held(self.items[at].1).iter().zip(&large[at]).fold(Names::default(), |names, (h, large)| {
             names.join(Names {
                 boxed: h.collection == Some(Collection::Boxed)
-                    || h.message.is_some_and(|i| boxed[at][i]),
+                    || h.message.is_some_and(|i| boxed[at][i])
+                    || *large,
                 string: matches!(h.ty, Ty::Text),
                 vec: h.collection.is_some(),
             })
@@ -529,28 +574,40 @@ impl<'m> World<'m> {
     /// layout that names no field of it.
     pub(super) fn facts(&self) -> Result<Facts, Error> {
         let n = self.items.len();
-        let mut boxed: Vec<Vec<bool>> = self
+        let (mut boxed, mut large): (Vec<_>, Vec<_>) = self
             .items
             .iter()
-            .map(|(_, item)| vec![false; held(item).iter().filter(|h| h.message.is_some()).count()])
-            .collect();
+            .map(|(_, item)| {
+                let held = held(item);
+                let messages = held.iter().filter(|h| h.message.is_some()).count();
+                (vec![false; messages], vec![false; held.len()])
+            })
+            .unzip();
         let mut sizes = vec![None; n];
         for at in 0..n {
             self.nested_fields(at)?;
-            self.size(at, &mut sizes, &mut Vec::new(), &mut boxed)?;
+            self.size(at, &mut sizes, &mut Vec::new(), (&mut boxed, &mut large))?;
         }
         // The greatest fixpoint: a cycle of items derives what nothing on it rules out.
         let mut caps = vec![Caps::ALL; n];
         loop {
             let mut changed = false;
             for at in 0..n {
-                let now = self.caps_of(at, &caps, &boxed)?;
+                let now = self.caps_of(at, &caps, (&boxed, &large))?;
                 changed |= now != caps[at];
                 caps[at] = now;
             }
             if !changed {
-                let names = (0..n).map(|at| self.names_of(at, &boxed)).collect();
-                return Ok(Facts { caps, boxed, names });
+                let names = (0..n).map(|at| self.names_of(at, (&boxed, &large))).collect();
+                let large = (self.items.iter().zip(&large))
+                    .map(|((_, item), large)| {
+                        (held(item).iter().zip(large))
+                            .filter(|(_, large)| **large)
+                            .filter_map(|(h, _)| Some((h.arm?, String::from(h.name))))
+                            .collect()
+                    })
+                    .collect();
+                return Ok(Facts { caps, boxed, large, names });
             }
         }
     }

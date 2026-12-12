@@ -50,7 +50,12 @@ impl Walk<'_> {
         item.links.push(quote!(<#cty as #root::Choice>::NODE));
         let d = doc_attr(doc);
         self.public_fields.extend(quote! { #d pub #ident: #cty, });
-        self.binds.push(Bind { name: ident.clone(), ty: quote!(#cty), value: quote!(#ident) });
+        self.binds.push(Bind {
+            name: ident.clone(),
+            ty: quote!(#cty),
+            value: quote!(#ident),
+            within: None,
+        });
         let prefix = window.as_ref().and_then(Prefix::of_len);
         let span = match window {
             None => row::Span::Chosen { on: row::On::of(on) },

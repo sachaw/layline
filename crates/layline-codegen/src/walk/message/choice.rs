@@ -80,7 +80,7 @@ fn lower_choice(
     derives: &[Derive],
     root: &Root,
 ) -> Result<(ChoiceParts, Vec<row::ArmDef>), Error> {
-    let Prelude { ok, err, some, none, option, vec, u8, i64, .. } = root.prelude();
+    let Prelude { ok, err, some, none, option, vec, boxed, u8, i64, .. } = root.prelude();
     crate::validate::validate_choice(c).map_err(|why| Error::Invalid(c.name.clone(), why))?;
     let name = ident(&c.name);
     let skip = crate::walk::tokens::serde_skip(derives, &c.derives);
@@ -112,22 +112,57 @@ fn lower_choice(
     for arm in &c.arms {
         let variant = ident(&arm.name);
         let reads = Reads::default();
-        let Walked { base, binds, parse, build, bytes, table, rows, .. } =
+        let Walked { base, binds, parse, bytes, table, rows, .. } =
             walk_segments(&mut item, &arm.body, arm.body.len(), Own::Arm(&reads))?;
 
-        let body = quote! { #base #bytes };
-        let read: Vec<&Bind> = binds.iter().filter(|b| reads.has(&b.name)).collect();
+        // The box holds the value itself, inside an `Option` of it. Encode reads the field
+        // through a reference to what the box holds.
+        let mut unbox = TokenStream::new();
+        let binds: Vec<(Bind, TokenStream)> = binds
+            .into_iter()
+            .map(|bind| {
+                let Bind { name, ty, value, within } = bind;
+                if !arm.boxed.iter().any(|field| ident(field) == name) {
+                    return (Bind { name: name.clone(), ty, value, within }, quote!(#name));
+                }
+                let held = quote::format_ident!("__box_{}", name);
+                let (ty, value, read) = match &within {
+                    Some(inner) => (
+                        quote!(#option<#boxed<#inner>>),
+                        quote!(#value.map(#boxed::new)),
+                        quote! { let #name: #option<&#inner> = #held.as_deref(); },
+                    ),
+                    None => (
+                        quote!(#boxed<#ty>),
+                        quote!(#boxed::new(#value)),
+                        quote! { let #name: &#ty = #held; },
+                    ),
+                };
+                if reads.has(&name) {
+                    unbox.extend(read);
+                }
+                (Bind { name, ty, value, within }, quote!(#held))
+            })
+            .collect();
+        let body = quote! { #unbox #base #bytes };
+        let read: Vec<&(Bind, TokenStream)> =
+            binds.iter().filter(|(b, _)| reads.has(&b.name)).collect();
         let (decl, ctor, pattern) = match binds.as_slice() {
             [] => (quote!(,), quote!(), quote!()),
-            [Bind { name, ty, value }] => {
-                let pattern = if read.is_empty() { quote!((_)) } else { quote!((#name)) };
+            [(Bind { ty, value, .. }, held)] => {
+                let pattern = if read.is_empty() { quote!((_)) } else { quote!((#held)) };
                 (quote!((#ty),), quote!((#value)), pattern)
             }
             many => {
-                let decls = many.iter().map(|Bind { name, ty, .. }| quote!(#name: #ty,));
-                let ids = read.iter().map(|b| &b.name);
+                let decls = many.iter().map(|(Bind { name, ty, .. }, _)| quote!(#name: #ty,));
+                let inits = many.iter().map(|(Bind { name, value, .. }, _)| {
+                    if *name == value.to_string() { quote!(#name,) } else { quote!(#name: #value,) }
+                });
+                let ids = read.iter().map(|(Bind { name, .. }, held)| {
+                    if *name == held.to_string() { quote!(#name,) } else { quote!(#name: #held,) }
+                });
                 let rest = (read.len() < many.len()).then(|| quote!(..));
-                (quote!({ #(#decls)* },), quote!({ #build }), quote!({ #(#ids,)* #rest }))
+                (quote!({ #(#decls)* },), quote!({ #(#inits)* }), quote!({ #(#ids)* #rest }))
             }
         };
         let doc = doc_attr(&arm.doc);
@@ -150,7 +185,7 @@ fn lower_choice(
             }
         });
         // Arms that read the same names at the same types and write the same bytes are one arm.
-        let reads: String = read.iter().map(|b| format!("{}: {};", b.name, b.ty)).collect();
+        let reads: String = read.iter().map(|(b, _)| format!("{}: {};", b.name, b.ty)).collect();
         let pattern = quote!(Self::#variant #pattern);
         let written = body.to_string();
         match encode_arms.iter_mut().find(|arm| arm.1 == reads && arm.2.to_string() == written) {
@@ -173,11 +208,17 @@ fn lower_choice(
             Some(n) => {
                 let len = int(n);
                 let bits = int(n as u64 * 8);
+                let (payload, read) = (quote!([#u8; #len]), quote!(__r.array()?));
+                let (payload, read) = if c.other_boxed {
+                    (quote!(#boxed<#payload>), quote!(#boxed::new(#read)))
+                } else {
+                    (payload, read)
+                };
                 (
-                    quote!([#u8; #len]),
+                    payload,
                     row::Span::Fixed(n as u64 * 8),
                     quote!(#root::table::Span::Fixed(#bits)),
-                    quote! { _ => #ok(Self::#other(__r.array()?)), },
+                    quote! { _ => #ok(Self::#other(#read)), },
                 )
             }
             None => {
@@ -215,7 +256,11 @@ fn lower_choice(
         encode_arms.push((
             vec![quote!(Self::#other(__raw))],
             String::new(),
-            quote! { out.push(__raw)?; },
+            if c.other_boxed {
+                quote! { out.push(__raw.as_slice())?; }
+            } else {
+                quote! { out.push(__raw)?; }
+            },
         ));
         (decode, quote! { Self::#other(_) => #none, })
     } else {

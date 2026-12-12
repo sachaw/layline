@@ -2,9 +2,9 @@
 
 use layline_codegen::emit::Module;
 use layline_codegen::{
-    Absence, BitOrder, Collection, Container, Count, Derive, DispatchArm, DispatchDef, Endian,
-    EnumDef, Expr, Field, Item, Kind, LayoutDef, Len, MessageDef, Presence, Range, Scalar, Segment,
-    Variant,
+    Absence, Arm, BitOrder, ChoiceDef, Collection, Container, Count, Derive, DispatchArm,
+    DispatchDef, Endian, EnumDef, Expr, Field, Item, Kind, LayoutDef, Len, MessageDef, Presence,
+    Range, Scalar, Segment, Variant,
 };
 
 fn u(bits: u64) -> Kind {
@@ -256,6 +256,36 @@ fn others() -> Vec<Item> {
     ]
 }
 
+/// One arm far larger than the others.
+fn uneven() -> Vec<Item> {
+    let wide = LayoutDef::new(
+        "Wide",
+        Container::Bytes { bytes: 256, endian: Endian::Be },
+        vec![Field::new("raw", Kind::bytes(256))],
+    );
+    let arm = |value, name: &str, kind| {
+        Arm::new(value, name, vec![Segment::block(vec![Field::new("value", kind)])])
+    };
+    let keyword = ChoiceDef::new(
+        "Keyword",
+        vec![
+            arm(1, "Byte", u(8)),
+            arm(2, "Long", u(64)),
+            arm(3, "Pair", Kind::Nested { ty: "Pair".into(), bytes: 4 }),
+            arm(4, "Wide", Kind::Nested { ty: "Wide".into(), bytes: 256 }),
+            Arm::new(
+                5,
+                "Maybe",
+                vec![Segment::opt(
+                    Presence::Prefix,
+                    Field::new("value", Kind::Nested { ty: "Wide".into(), bytes: 256 }),
+                )],
+            ),
+        ],
+    );
+    vec![Item::Layout(wide), Item::Choice(keyword)]
+}
+
 pub fn module() -> Module {
-    Module::new([layouts(), collections(), values(), others()].concat())
+    Module::new([layouts(), collections(), values(), others(), uneven()].concat())
 }

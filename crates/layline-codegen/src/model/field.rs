@@ -230,7 +230,7 @@ pub enum Kind {
         ty: String,
         /// Whether the Rust field is a `Box`. A derive reads it from the field's type. `emit`
         /// sets it itself: it boxes a message on a cycle of types, which would have no size
-        /// otherwise, and one too large for a choice arm to hold inline.
+        /// otherwise.
         boxed: bool,
         /// The values passed as the message's [`needs`](crate::MessageDef::needs), in order: each an
         /// [`Expr`](crate::Expr) the holder evaluates, as [`Segment::Switch::with`](crate::Segment)

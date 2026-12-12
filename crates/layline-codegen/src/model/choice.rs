@@ -35,13 +35,16 @@ pub struct Arm {
     pub name: String,
     /// Documentation.
     pub doc: Option<String>,
+    /// The fields the variant holds in a `Box`, which is inside the `Option` of an optional
+    /// field. `emit` sets it itself: it boxes a value too large for an arm to hold inline.
+    pub boxed: Vec<String>,
 }
 
 impl Arm {
     /// An undocumented arm.
     #[must_use]
     pub fn new(value: u64, name: &str, body: Vec<Segment>) -> Self {
-        Self { value, body, name: String::from(name), doc: None }
+        Self { value, body, name: String::from(name), doc: None, boxed: Vec::new() }
     }
 
     /// Sets the documentation.
@@ -76,6 +79,8 @@ pub struct ChoiceDef {
     ///
     /// `None` takes the rest of the body, so no field can follow the switch.
     pub other_bytes: Option<usize>,
+    /// Whether the fallback holds its bytes in a `Box`, as [`Arm::boxed`] is set.
+    pub other_boxed: bool,
     /// Documentation.
     pub doc: Option<String>,
     /// Derives for this choice, written after the module's.
@@ -105,6 +110,7 @@ impl ChoiceDef {
             arms,
             other: None,
             other_bytes: None,
+            other_boxed: false,
             doc: None,
             derives: Vec::new(),
             depth: None,

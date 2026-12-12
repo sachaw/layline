@@ -274,7 +274,12 @@ impl Walk<'_> {
 
         let d = doc_attr(doc);
         self.public_fields.extend(quote! { #d pub #ident: #ty, });
-        self.binds.push(Bind { name: ident.clone(), ty: ty.clone(), value: quote!(#ident) });
+        self.binds.push(Bind {
+            name: ident.clone(),
+            ty: ty.clone(),
+            value: quote!(#ident),
+            within: None,
+        });
 
         let sub = format_ident!("__{}Ck{}", self.owner, item.ck_n);
         item.ck_n += 1;

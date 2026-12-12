@@ -149,6 +149,8 @@ pub(super) struct Bind {
     pub(super) name: Ident,
     pub(super) ty: TokenStream,
     pub(super) value: TokenStream,
+    /// The type `ty` is an `Option` of, if it is one.
+    pub(super) within: Option<TokenStream>,
 }
 
 /// A generated body: field declarations, decode, encode and table.

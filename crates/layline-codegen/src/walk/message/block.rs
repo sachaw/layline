@@ -212,7 +212,7 @@ impl Walk<'_> {
             } else {
                 (ty, quote!(#sub_var.#fname))
             };
-            self.binds.push(Bind { name: fname.clone(), ty, value });
+            self.binds.push(Bind { name: fname.clone(), ty, value, within: None });
             if f.stated
                 && let Some((_, Derived::Flags { bits, .. })) = self
                     .derived

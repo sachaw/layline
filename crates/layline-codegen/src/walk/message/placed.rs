@@ -39,7 +39,8 @@ impl Walk<'_> {
         let ty = if absent.is_some() { quote!(#option<#inner>) } else { inner.clone() };
         let d = doc_attr(doc);
         self.public_fields.extend(quote! { #d pub #ident: #ty, });
-        self.binds.push(Bind { name: ident.clone(), ty, value: quote!(#ident) });
+        let within = absent.is_some().then(|| inner.clone());
+        self.binds.push(Bind { name: ident.clone(), ty, value: quote!(#ident), within });
 
         item.hold(super::refuse::held_refusal(kind, owner, root));
         let ctx = self.with_ctx(kind, field, own)?;
