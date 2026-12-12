@@ -1,7 +1,7 @@
 //! Compile-time checks on types the derive cannot resolve.
 
-use proc_macro2::{Group, Span, TokenStream, TokenTree};
-use quote::{format_ident, quote_spanned};
+use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
+use quote::quote_spanned;
 
 use layline_codegen::Root;
 
@@ -27,24 +27,14 @@ pub(crate) fn assert_msg(text: String) -> String {
     text.replace('{', "{{").replace('}', "}}")
 }
 
-/// Emits a check that `ty` implements `bound`, a path under the root, reported at `span`.
+/// Emits a check that `ty` meets `must`, a requirement of the runtime's `__private::must`,
+/// reported at `span`.
 ///
-/// The compiler prints the probe function's name beside an unmet bound.
-pub(crate) fn bound(
-    probe: &str,
-    field: &str,
-    ty: &TokenStream,
-    bound: TokenStream,
-    span: Span,
-    root: &Root,
-) -> TokenStream {
+/// The trait's `on_unimplemented` words the error for an unmet one.
+pub(crate) fn bound(must: &str, ty: &TokenStream, span: Span, root: &Root) -> TokenStream {
     let root = layline_codegen::__derive::respan(root, span);
-    let probe = format_ident!("__layline_{probe}_{field}");
+    let must = Ident::new(must, span);
     quote_spanned! {span=>
-        const _: () = {
-            #[allow(non_snake_case)]
-            fn #probe<T: #root::#bound>() {}
-            let _ = #probe::<#ty>;
-        };
+        const _: () = #root::__private::must::#must::<#ty>();
     }
 }

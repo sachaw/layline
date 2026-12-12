@@ -112,7 +112,8 @@ impl Constants {
 }
 
 /// The constants of the item `name`, in its impl of `of`, that refuses `own` by itself, links to
-/// `links` and ends as `end` says. `id` distinguishes its node from every other.
+/// `links` and ends as `end` says. `this` names the item inside that impl, and `id` distinguishes
+/// its node from every other.
 ///
 /// An item that links to nothing keeps the default node, and its constants are what it decides
 /// alone. Otherwise its node is a `static`, and each constant copies a `static` that is a search
@@ -121,7 +122,7 @@ pub(super) fn constants(
     own: &TokenStream,
     links: &[TokenStream],
     end: &End,
-    (name, of): (&TokenStream, &TokenStream),
+    (name, this, of): (&TokenStream, &TokenStream, &TokenStream),
     id: &str,
     root: &Root,
 ) -> Constants {
@@ -143,7 +144,7 @@ pub(super) fn constants(
     let (fallible, value) = match known(own) {
         Some(true) => (quote!(true), quote!(true)),
         _ if links.is_empty() => (own.clone(), own.clone()),
-        _ => (quote!(<#name as #of>::ENCODE_FALLIBLE), searched(quote!(refuses))),
+        _ => (quote!(<#this as #of>::ENCODE_FALLIBLE), searched(quote!(refuses))),
     };
     let node = linked.then(|| {
         quote! {
@@ -247,7 +248,7 @@ mod tests {
     fn an_item_that_links_nowhere_decides_its_constants_alone() {
         let root = Root::default();
         let (m, of) = (quote!(M), quote!(::layline::Message));
-        let this = (&m, &of);
+        let this = (&m, &m, &of);
         let alone = constants(&quote!(false), &[], &End::default(), this, "M", &root);
         assert_eq!(alone.fallible.to_string(), "false");
         assert!(alone.node.is_empty());

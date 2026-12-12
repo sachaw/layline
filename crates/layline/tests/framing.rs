@@ -8,8 +8,7 @@ use std::collections::HashSet;
 use layline::table::{By, Presence, Span};
 use layline::{EncodeError, Message, MessageRef, ParseError, Stated};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// JET's string8 pair: each string is a `u8` byte length, then the text.
 #[derive(Message, Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -419,23 +418,23 @@ fn a_switch_and_a_borrowed_run_take_a_prefix() {
 }
 
 fn text(r: &mut rng::Rng, most: u64) -> String {
-    (0..r.next() % most).map(|_| char::from(b'a' + (r.next() % 26) as u8)).collect()
+    (0..r.word() % most).map(|_| char::from(b'a' + (r.word() % 26) as u8)).collect()
 }
 
 #[test]
 fn random_frames_round_trip_and_compare_equal() {
     let mut r = rng::Rng(0xF4A3_1E5D_0000_0006);
     for _ in 0..2048 {
-        let headers = (0..r.next() % 4)
+        let headers = (0..r.word() % 4)
             .map(|_| Header {
                 key: text(&mut r, 6),
-                value: vec![r.next() as u8; (r.next() % 5) as usize],
+                value: vec![r.word() as u8; (r.word() % 5) as usize],
             })
             .collect();
         let m = ReceivedMessage {
             origin: ClientId { node_id: text(&mut r, 8), name: text(&mut r, 8) },
             headers,
-            data: vec![r.next() as u8; (r.next() % 9) as usize],
+            data: vec![r.word() as u8; (r.word() % 9) as usize],
         };
         let frame = Frame {
             size: Stated::default(),
@@ -447,12 +446,12 @@ fn random_frames_round_trip_and_compare_equal() {
         assert_eq!((&back, used), (&frame, wire.len()));
         assert_eq!(back.encode().unwrap(), wire);
 
-        let opt = |r: &mut rng::Rng| r.next().is_multiple_of(2);
+        let opt = |r: &mut rng::Rng| r.word().is_multiple_of(2);
         let info = ConnectionInfo {
             client_id: opt(&mut r).then(|| text(&mut r, 5)),
-            properties: opt(&mut r).then(|| vec![7; (r.next() % 4) as usize]),
+            properties: opt(&mut r).then(|| vec![7; (r.word() % 4) as usize]),
             broker_path: opt(&mut r).then(|| {
-                (0..r.next() % 3)
+                (0..r.word() % 3)
                     .map(|_| Throwable {
                         class: opt(&mut r).then(|| text(&mut r, 4)),
                         message: None,
@@ -472,12 +471,12 @@ fn random_bytes_decode_to_what_encodes_back() {
     let mut r = rng::Rng(0xF4A3_1E5D_0000_0007);
     let mut whole = 0;
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; (r.next() % 24) as usize];
+        let mut buf = vec![0u8; (r.word() % 24) as usize];
         r.fill(&mut buf);
         // Mostly small bytes, so flags and lengths are often ones decode accepts.
         for b in buf.iter_mut() {
-            if !r.next().is_multiple_of(4) {
-                *b = (r.next() % 3) as u8;
+            if !r.word().is_multiple_of(4) {
+                *b = (r.word() % 3) as u8;
             }
         }
         if let Ok((info, used)) = ConnectionInfo::decode(&buf) {

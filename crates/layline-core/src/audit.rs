@@ -753,6 +753,15 @@ E Element::Unknown 0
         impl Layout for Hand {
             const NAME: &'static str = "Hand";
             const WIRE_BYTES: usize = 5;
+            type Wire = [u8; 5];
+            type Decoded = Self;
+            type Encoded = [u8; 5];
+            fn decode(_: &[u8; 5]) -> Self {
+                Self
+            }
+            fn encode(&self) -> [u8; 5] {
+                [0; 5]
+            }
             fn decode_slice(_: &[u8]) -> Result<Self, crate::ParseError> {
                 Err(crate::ParseError::Short { need_bytes: 5, got_bytes: 0, at: 0 })
             }
@@ -781,6 +790,15 @@ S Hand count byte 4
         impl Layout for Bare {
             const NAME: &'static str = "Bare";
             const WIRE_BYTES: usize = 5;
+            type Wire = [u8; 5];
+            type Decoded = Self;
+            type Encoded = [u8; 5];
+            fn decode(_: &[u8; 5]) -> Self {
+                Self
+            }
+            fn encode(&self) -> [u8; 5] {
+                [0; 5]
+            }
             fn decode_slice(_: &[u8]) -> Result<Self, crate::ParseError> {
                 Err(crate::ParseError::Short { need_bytes: 5, got_bytes: 0, at: 0 })
             }

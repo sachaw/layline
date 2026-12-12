@@ -4,12 +4,17 @@ members = [
     "crates/layline-core",
     "crates/layline-derive",
     "crates/layline-codegen",
+    "crates/layline-lint-corpus",
+    "crates/layline-lint-corpus/models",
+    "crates/layline-lint-corpus/plain",
+    "crates/layline-test-support",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MPL-2.0"
 repository = "https://github.com/sachaw/layline"
 documentation = "https://docs.rs/layline"
@@ -17,5 +22,5 @@ keywords = ["binary", "parsing", "bitfield", "protocol", "no-std"]
 categories = ["encoding", "parser-implementations", "embedded", "no-std"]
 
 [workspace.dependencies]
-layline-core = { path = "crates/layline-core", version = "0.7.0", default-features = false }
-layline-derive = { path = "crates/layline-derive", version = "0.7.0" }
+layline-core = { path = "crates/layline-core", version = "0.8.0", default-features = false }
+layline-derive = { path = "crates/layline-derive", version = "0.8.0" }

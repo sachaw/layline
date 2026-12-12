@@ -3,10 +3,8 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/checksum.rs"]
-mod checksum;
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::checksum;
+use layline_test_support::fixtures;
 
 use checksum::RotateAddSum;
 use fixtures::Sealed;

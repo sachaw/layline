@@ -20,6 +20,11 @@
 /// One.encode(&mut out).unwrap();
 /// assert_eq!(out.written(), &[1]);
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not delimit itself",
+    label = "not a `VarCodec`",
+    note = "`#[var]` needs a type that implements `layline::VarCodec`, such as `layline::num::Uleb128`"
+)]
 pub trait VarCodec: Sized {
     /// Decode from the start of `bytes`. Returns the value and the bytes consumed.
     ///

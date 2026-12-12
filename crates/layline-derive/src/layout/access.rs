@@ -1,14 +1,18 @@
 //! Generated code that reads and writes one field.
 
+use std::cmp::Ordering;
+
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::quote;
 
+use layline_codegen::__derive::int_as;
 use layline_codegen::{Endian, Root};
 
 use super::{Body, Packed, Plan, Prim, Reading};
 
 pub(super) enum Access {
-    /// The whole layout loaded as one `u128`, indexed through `__LAYLINE_LENSES`.
+    /// The whole layout loaded as one `u128` into `__raw` or built in `__bits`, indexed through
+    /// `__LAYLINE_LENSES`. Only decode and encode load it whole.
     Container { idx: usize, wide: bool },
     /// The whole layout loaded as one native register of `reg` bytes, shifted and masked.
     Register { start: u32, width: u32, reg: usize },
@@ -24,8 +28,6 @@ pub(super) enum Access {
         shift: u32,
         /// `width` ones.
         mask: u128,
-        /// Whether the field is a `u128`.
-        wide: bool,
         /// A 17th byte out of the integer's reach, as `(wire byte, field bits in it)`.
         tail: Option<(usize, u32)>,
     },
@@ -44,15 +46,20 @@ pub(super) enum Order {
 }
 
 impl Order {
-    /// The scalar `ty` read from the byte array `bytes`.
-    pub(super) fn read(&self, ty: &TokenStream, bytes: TokenStream) -> TokenStream {
+    fn reader(&self, ty: &TokenStream) -> TokenStream {
         match self {
             Order::Fixed(endian) => {
                 let (from, _) = byte_fns(*endian);
-                quote! { #ty::#from(#bytes) }
+                quote! { #ty::#from }
             }
-            Order::Held(order) => quote! { <__O as #order>::read::<#ty>(#bytes) },
+            Order::Held(order) => quote! { <__O as #order>::read::<#ty> },
         }
+    }
+
+    /// The scalar `ty` read from the byte array `bytes`.
+    pub(super) fn read(&self, ty: &TokenStream, bytes: TokenStream) -> TokenStream {
+        let reader = self.reader(ty);
+        quote! { #reader(#bytes) }
     }
 
     /// The bytes of the scalar `value`.
@@ -67,6 +74,7 @@ impl Order {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Writing<'a> {
     pub(super) place: &'a Place,
     /// The field's index into `__LAYLINE_LENSES`.
@@ -75,6 +83,41 @@ pub(super) struct Writing<'a> {
     /// Refuse a value its field cannot hold, rather than keep its low bits: encode without
     /// `truncate`. A nested layout refuses as its own encode does either way.
     pub(super) fits_guard: bool,
+    /// Whether the value written is behind a reference: a nested layout a view's setter or a
+    /// block's `encode_in` borrows.
+    pub(super) borrowed: bool,
+    /// The `Encodes` a refusal returns through, in an encode whose return type only the held
+    /// types settle. Any other refusal is a `?`.
+    pub(super) finish: Option<&'a TokenStream>,
+}
+
+impl Writing<'_> {
+    /// The value of the `Result` `tried`, or the refusal returned.
+    fn pass(&self, tried: TokenStream) -> TokenStream {
+        match self.finish {
+            None => quote!(#tried?),
+            Some(encodes) => quote! {
+                match #tried {
+                    ::core::result::Result::Ok(__held) => __held,
+                    ::core::result::Result::Err(__err) => {
+                        return #encodes::finish(::core::result::Result::Err(__err));
+                    }
+                }
+            },
+        }
+    }
+
+    /// The `Result<(), _>` `tried` as a statement, which returns the refusal.
+    fn run(&self, tried: TokenStream) -> TokenStream {
+        match self.finish {
+            None => quote!(#tried?;),
+            Some(encodes) => quote! {
+                if let ::core::result::Result::Err(__err) = #tried {
+                    return #encodes::finish(::core::result::Result::Err(__err));
+                }
+            },
+        }
+    }
 }
 
 pub(super) struct Place {
@@ -88,31 +131,13 @@ pub(super) struct Place {
 }
 
 impl Access {
-    /// Whether the access works in a register of exactly `bits` bits, so a cast would be a no-op.
-    fn register_is(&self, bits: u32) -> bool {
-        matches!(self, Access::Register { reg, .. } if *reg as u32 * 8 == bits)
-    }
-
-    fn u64_raw(&self) -> bool {
-        matches!(self, Access::Container { wide: false, .. }) || self.register_is(64)
-    }
-
-    fn wide(&self) -> bool {
-        matches!(self, Access::Container { wide: true, .. } | Access::Window { wide: true, .. })
-    }
-
-    fn raw_ty(&self) -> TokenStream {
+    /// The width of the unsigned integer the access loads and stores.
+    fn bits(&self) -> u32 {
         match self {
-            Access::Container { wide: true, .. } => quote!(::core::primitive::u128),
-            Access::Container { .. } => quote!(::core::primitive::u64),
-            Access::Window { reg, .. } | Access::Register { reg, .. } => {
-                let i = win_ty(*reg);
-                quote!(::core::primitive::#i)
-            }
-            Access::Region { ty, .. } | Access::Whole { ty, .. } => {
-                let i = ty.ident();
-                quote!(::core::primitive::#i)
-            }
+            Access::Container { wide: true, .. } => 128,
+            Access::Container { .. } => 64,
+            Access::Window { reg, .. } | Access::Register { reg, .. } => reg_bits(*reg),
+            Access::Region { ty, .. } | Access::Whole { ty, .. } => reg_bits(ty.width()),
         }
     }
 }
@@ -188,10 +213,9 @@ impl Plan<'_> {
 
     fn window(&self, at: u64, p: &Packed) -> Access {
         let (c0, span) = self.container_window(at, u64::from(p.bits));
-        let wide = p.wide();
         let shift = (at % 8) as u32;
         let mask = wide_mask_of(p.bits);
-        let reg = if wide { 16 } else { span.next_power_of_two() };
+        let reg = if p.wide() { 16 } else { span.next_power_of_two() };
         if span <= 16 {
             return Access::Window {
                 offset: self.wire_offset(c0, span),
@@ -199,18 +223,16 @@ impl Plan<'_> {
                 reg,
                 shift,
                 mask,
-                wide,
                 tail: None,
             };
         }
-        ::core::assert!(span == 17 && wide, "only a 122+-bit carry can span 17 bytes");
+        ::core::assert!(span == 17 && p.wide(), "only a 122+-bit carry can span 17 bytes");
         Access::Window {
             offset: self.wire_offset(c0, 16),
             len: 16,
             reg: 16,
             shift,
             mask,
-            wide,
             tail: Some((self.wire_offset(c0 + 16, 1), p.bits - (128 - shift))),
         }
     }
@@ -263,15 +285,16 @@ impl Plan<'_> {
         buf: &TokenStream,
     ) -> TokenStream {
         if reg == 1 {
+            let offset = size(offset);
             return quote! { #buf[#offset] };
         }
+        let real = (0..len).map(|i| {
+            let at = size(offset + i);
+            quote! { #buf[#at] }
+        });
         let ty = win_ty(reg);
         let ty = quote!(::core::primitive::#ty);
         let (from, _) = byte_fns(self.endian);
-        let real = (0..len).map(|i| {
-            let at = offset + i;
-            quote! { #buf[#at] }
-        });
         let pad = (0..reg - len).map(|_| quote!(0u8));
         match self.endian {
             Endian::Le => quote! { #ty::#from([ #(#real,)* #(#pad),* ]) },
@@ -280,157 +303,149 @@ impl Plan<'_> {
     }
 
     fn load(&self, a: &Access, place: &Place) -> TokenStream {
-        let root = self.root;
         match a {
             Access::Container { idx, wide } => {
-                let lens = self.lens(*idx);
-                let raw = if place.hoisted {
-                    quote!(__raw)
-                } else {
-                    let (from, _) = wire_fns(self.endian);
-                    let (bits, wire_bytes) = (self.bits, self.wire_bytes);
-                    let buf_ref = &place.buf_ref;
-                    quote! { #root::__private::BitWord::<#bits, #wire_bytes>::#from(#buf_ref).raw() }
-                };
-                if *wide {
-                    quote! { #lens.extract_wide(#raw) }
-                } else {
-                    quote! { #lens.extract(#raw) }
-                }
+                let extract = if *wide { quote!(extract_wide) } else { quote!(extract) };
+                quote! { Self::__LAYLINE_LENSES[#idx].#extract(__raw) }
             }
             Access::Register { start, width, reg } => {
-                let mut read = quote!(__raw);
-                if *start != 0 {
-                    read = quote! { (#read >> #start) };
-                }
-                if start + width < *reg as u32 * 8 {
-                    let mask = win_literal(*reg, wide_mask_of(*width));
-                    read = quote! { (#read & #mask) };
-                }
-                read
+                let mask = (start + width < reg_bits(*reg))
+                    .then(|| win_literal(*reg, wide_mask_of(*width)));
+                field_bits(quote!(__raw), *start, mask)
             }
-            Access::Window { offset, len, reg, shift, mask, tail, .. } => {
-                let mut read = self.window_bytes(*offset, *len, *reg, &place.buf);
-                if *shift != 0 {
-                    read = quote! { (#read >> #shift) };
+            Access::Window { offset, len, reg, shift, mask, tail } => {
+                let bytes = self.window_bytes(*offset, *len, *reg, &place.buf);
+                let mask = (*mask != reg_ones(*reg)).then(|| win_literal(*reg, *mask));
+                let Some((byte, _)) = tail else {
+                    return field_bits(bytes, *shift, mask);
+                };
+                let (up, buf, byte) = (128 - *shift, &place.buf, size(*byte));
+                let read = quote! {
+                    (#bytes >> #shift) | (::core::primitive::u128::from(#buf[#byte]) << #up)
+                };
+                match mask {
+                    Some(mask) => quote! { (#read) & #mask },
+                    None => read,
                 }
-                if let Some((byte, _)) = tail {
-                    let up = 128 - *shift;
-                    let buf = &place.buf;
-                    read = quote! { (#read | ((#buf[#byte] as ::core::primitive::u128) << #up)) };
-                }
-                if *mask != reg_ones(*reg) {
-                    let mask = win_literal(*reg, *mask);
-                    read = quote! { (#read & #mask) };
-                }
-                read
             }
             Access::Region { ty, byte, off, mask } => {
                 let load = scalar_read(*ty, *byte, &place.buf, &self.order());
-                let mask = uint_literal(*ty, *mask);
-                quote! { ((#load >> #off) & #mask) }
+                let mask = (*mask != mask_of(reg_bits(ty.width())))
+                    .then(|| win_literal(ty.width(), u128::from(*mask)));
+                field_bits(load, *off, mask)
             }
             Access::Whole { ty, offset } => scalar_read(*ty, *offset, &place.buf, &self.order()),
         }
+    }
+
+    /// Stores `new`, the value of the integer of `reg` bytes over the window at `offset`.
+    fn window_write(
+        &self,
+        offset: usize,
+        len: usize,
+        reg: usize,
+        buf: &TokenStream,
+        new: &TokenStream,
+    ) -> TokenStream {
+        if reg == 1 {
+            let offset = size(offset);
+            return quote! { #buf[#offset] = #new; };
+        }
+        let (_, to) = byte_fns(self.endian);
+        let bytes = if reg == len {
+            quote!(__new.#to())
+        } else {
+            let first = match self.endian {
+                Endian::Le => 0,
+                Endian::Be => reg - len,
+            };
+            let picks = (first..first + len).map(|i| quote!(__b[#i]));
+            quote! {{
+                let __b = __new.#to();
+                [ #(#picks),* ]
+            }}
+        };
+        let put = put(buf, offset, len, &bytes);
+        quote! {{
+            let __new = #new;
+            #put
+        }}
+    }
+
+    /// Stores the prefix, if it has a value, over its bits of `place`.
+    pub(super) fn prefix_store(&self, place: &Place) -> Option<TokenStream> {
+        let value = self.prefix_value?;
+        let Access::Window { offset, len, reg, shift, mask, .. } = self.prefix_window() else {
+            unreachable!("prefix_window builds a window")
+        };
+        let keep = reg_ones(reg) & !(mask << shift);
+        let value = win_literal(reg, (value & mask) << shift);
+        let new = if keep == 0 {
+            quote!(#value)
+        } else {
+            let (cur, keep) =
+                (self.window_bytes(offset, len, reg, &place.buf), win_literal(reg, keep));
+            quote! { (#cur & #keep) | #value }
+        };
+        Some(self.window_write(offset, len, reg, &place.buf, &new))
     }
 
     pub(super) fn store(&self, a: &Access, place: &Place, raw: TokenStream) -> TokenStream {
         let root = self.root;
         match a {
             Access::Container { idx, wide } => {
-                let lens = self.lens(*idx);
                 let insert = if *wide { quote!(insert_wide) } else { quote!(insert) };
-                if place.hoisted {
-                    return quote! { __bits = #lens.#insert(__bits, #raw); };
-                }
-                let (from, to) = wire_fns(self.endian);
-                let (bits, wire_bytes) = (self.bits, self.wire_bytes);
-                let (buf, buf_ref) = (&place.buf, &place.buf_ref);
-                quote! {
-                    let mut __w = #root::__private::BitWord::<#bits, #wire_bytes>::#from(#buf_ref);
-                    __w.set_raw(#lens.#insert(__w.raw(), #raw));
-                    #buf = __w.#to();
-                }
+                quote! { __bits = Self::__LAYLINE_LENSES[#idx].#insert(__bits, #raw); }
             }
             Access::Register { start, width, reg } => {
-                let value = if *width < *reg as u32 * 8 {
-                    let mask = win_literal(*reg, wide_mask_of(*width));
-                    quote! { ((#raw) & #mask) }
-                } else {
-                    quote! { (#raw) }
-                };
-                if *start == 0 {
-                    quote! { __bits |= #value; }
-                } else {
-                    quote! { __bits |= #value << #start; }
-                }
+                let mask =
+                    (*width < reg_bits(*reg)).then(|| win_literal(*reg, wide_mask_of(*width)));
+                let value = placed(raw, mask, *start);
+                quote! { __bits |= #value; }
             }
-            Access::Window { offset, len, reg, shift, mask, tail, .. } => {
+            Access::Window { offset, len, reg, shift, mask, tail } => {
                 let (offset, len, reg, shift) = (*offset, *len, *reg, *shift);
                 let buf = &place.buf;
                 let (bind, raw) = match tail {
                     Some(_) => (quote! { let __v = #raw; }, quote!(__v)),
                     None => (quote!(), raw),
                 };
-                let mut value = if *mask == reg_ones(reg) {
-                    quote! { (#raw) }
-                } else {
-                    let m = win_literal(reg, *mask);
-                    quote! { ((#raw) & #m) }
-                };
-                if shift != 0 {
-                    value = quote! { (#value << #shift) };
-                }
                 let keep = reg_ones(reg) & !(*mask << shift);
-                let new = if keep == 0 {
-                    value
-                } else {
-                    let keep = win_literal(reg, keep);
-                    let cur = self.window_bytes(offset, len, reg, buf);
-                    quote! { ((#cur & #keep) | #value) }
+                let new = merged(
+                    self.window_bytes(offset, len, reg, buf),
+                    (keep != 0).then(|| win_literal(reg, keep)),
+                    raw.clone(),
+                    (*mask != reg_ones(reg)).then(|| win_literal(reg, *mask)),
+                    shift,
+                );
+                let write = self.window_write(offset, len, reg, buf, &new);
+                let Some((byte, bits)) = *tail else {
+                    return write;
                 };
-                if reg == 1 {
-                    return quote! { #buf[#offset] = #new; };
-                }
-                let (_, to) = byte_fns(self.endian);
-                let bytes = if reg == len {
-                    quote!(__new.#to())
-                } else {
-                    let first = match self.endian {
-                        Endian::Le => 0,
-                        Endian::Be => reg - len,
-                    };
-                    let picks = (first..first + len).map(|i| quote!(__b[#i]));
-                    quote! {{
-                        let __b = __new.#to();
-                        [ #(#picks),* ]
-                    }}
-                };
-                let put = put(buf, &quote!(#offset), len, &bytes);
-                let odd = tail.map(|(byte, bits)| {
-                    let down = 128 - shift;
-                    let keep = Literal::u8_suffixed(!(((1u16 << bits) - 1) as u8));
-                    let m = Literal::u8_suffixed(((1u16 << bits) - 1) as u8);
-                    quote! {
-                        #buf[#byte] = (#buf[#byte] & #keep)
-                            | (((#raw >> #down) as ::core::primitive::u8) & #m);
-                    }
-                });
+                let (down, ones) = (128 - shift, (1u128 << bits) - 1);
+                let (keep, m) = (win_literal(1, !ones), win_literal(1, ones));
+                let low = resize(quote!(#raw >> #down), 128, 8, root);
+                let byte = size(byte);
                 quote! {{
                     #bind
-                    let __new = #new;
-                    #put
-                    #odd
+                    #write
+                    #buf[#byte] = (#buf[#byte] & #keep) | (#low & #m);
                 }}
             }
             Access::Region { ty, byte, off, mask } => {
                 let order = self.order();
-                let load = scalar_read(*ty, *byte, &place.buf, &order);
-                let mask = uint_literal(*ty, *mask);
-                let put = put(&place.buf, &quote!(#byte), ty.width(), &order.write(quote!(__new)));
+                let (reg, ones) = (ty.width(), mask_of(reg_bits(ty.width())));
+                let keep = ones & !(*mask << off);
+                let new = merged(
+                    scalar_read(*ty, *byte, &place.buf, &order),
+                    (keep != 0).then(|| win_literal(reg, u128::from(keep))),
+                    raw,
+                    (*mask != ones).then(|| win_literal(reg, u128::from(*mask))),
+                    *off,
+                );
+                let put = put(&place.buf, *byte, reg, &order.write(quote!(__new)));
                 quote! {{
-                    let __cur = #load;
-                    let __new = (__cur & !(#mask << #off)) | (((#raw) & #mask) << #off);
+                    let __new = #new;
                     #put
                 }}
             }
@@ -439,30 +454,86 @@ impl Plan<'_> {
             }
         }
     }
+}
 
-    fn lens(&self, idx: usize) -> TokenStream {
-        let owner = &self.ident;
-        quote! { #owner::__LAYLINE_LENSES[#idx] }
+fn reg_bits(reg: usize) -> u32 {
+    reg as u32 * 8
+}
+
+fn uint(bits: u32) -> TokenStream {
+    let ty = win_ty((bits / 8) as usize);
+    quote!(::core::primitive::#ty)
+}
+
+/// The unsigned `raw` of `from` bits as an unsigned integer of `to` bits: widened, or its low
+/// bits.
+pub(super) fn resize(raw: TokenStream, from: u32, to: u32, root: &Root) -> TokenStream {
+    let ty = uint(to);
+    match from.cmp(&to) {
+        Ordering::Equal => raw,
+        Ordering::Less => quote! { #ty::from(#raw) },
+        Ordering::Greater => quote! { #root::__private::value::Low::<#ty>::low(#raw) },
     }
 }
 
-pub(super) fn sign_extend(raw: TokenStream, width: u32, ty: &syn::Type) -> TokenStream {
-    let shift = 64 - width;
-    quote! {
-        ((((#raw) as ::core::primitive::u64) << #shift) as ::core::primitive::i64 >> #shift) as #ty
+/// The field of the register `raw` that starts at bit `shift`: the bits `mask` holds, or every
+/// bit above for `None`.
+pub(super) fn field_bits(raw: TokenStream, shift: u32, mask: Option<Literal>) -> TokenStream {
+    match (shift, mask) {
+        (0, None) => raw,
+        (0, Some(mask)) => quote! { #raw & #mask },
+        (_, None) => quote! { #raw >> #shift },
+        (_, Some(mask)) => quote! { (#raw >> #shift) & #mask },
+    }
+}
+
+/// The value `raw` as the field of a register that starts at bit `shift`, narrowed to the bits
+/// `mask` holds.
+pub(super) fn placed(raw: TokenStream, mask: Option<Literal>, shift: u32) -> TokenStream {
+    match (mask, shift) {
+        (None, 0) => raw,
+        (Some(mask), 0) => quote! { #raw & #mask },
+        (None, _) => quote! { #raw << #shift },
+        (Some(mask), _) => quote! { (#raw & #mask) << #shift },
+    }
+}
+
+/// The register `cur` with the field at `shift` set to `raw`. `keep` holds every bit the field
+/// leaves, and is `None` for a field that fills the register.
+fn merged(
+    cur: TokenStream,
+    keep: Option<Literal>,
+    raw: TokenStream,
+    mask: Option<Literal>,
+    shift: u32,
+) -> TokenStream {
+    let value = placed(raw, mask, shift);
+    match keep {
+        Some(keep) => quote! { (#cur & #keep) | (#value) },
+        None => value,
+    }
+}
+
+/// The bits of the signed `value`, extended to 64.
+pub(super) fn signed_raw(value: &TokenStream, ty: &syn::Type) -> TokenStream {
+    if int_width(ty) == 64 {
+        quote! { #value.cast_unsigned() }
+    } else {
+        quote! { ::core::primitive::i64::from(#value).cast_unsigned() }
     }
 }
 
 fn decode_value(p: &Packed, a: &Access, raw: TokenStream, root: &Root) -> TokenStream {
     let ty = &p.ty;
     match p.reading {
-        Reading::Uint(_) if a.wide() => raw,
-        Reading::Uint(prim) if a.register_is(prim) => raw,
         Reading::Native(_) => raw,
-        Reading::Uint(_) => quote! { #raw as #ty },
-        Reading::Int => sign_extend(raw, p.bits, ty),
+        Reading::Uint(prim) => resize(raw, a.bits(), prim, root),
+        Reading::Int => {
+            let (raw, bits) = (resize(raw, a.bits(), 64, root), p.bits);
+            quote! { <#ty as #root::__private::value::Raw>::from_raw(#raw, #bits) }
+        }
         Reading::Bool | Reading::Codec => {
-            let raw = widen(raw, a);
+            let raw = resize(raw, a.bits(), 64, root);
             quote! { <#ty as #root::FieldCodec>::from_raw(#raw) }
         }
     }
@@ -472,56 +543,27 @@ fn encode_raw(
     p: &Packed,
     a: &Access,
     value: &TokenStream,
-    refused: Option<&syn::Ident>,
+    w: &Writing<'_>,
     root: &Root,
 ) -> TokenStream {
     let ty = &p.ty;
-    let raw_ty = a.raw_ty();
     match p.reading {
-        Reading::Uint(_) if a.wide() => quote!(#value),
-        Reading::Uint(prim) if a.register_is(prim) => quote!(#value),
         Reading::Native(_) => quote!(#value),
-        Reading::Uint(_) => quote! { #value as #raw_ty },
-        Reading::Int => quote! { (#value as ::core::primitive::i64) as #raw_ty },
+        Reading::Uint(prim) => resize(quote!(#value), prim, a.bits(), root),
+        Reading::Int => resize(signed_raw(value, ty), 64, a.bits(), root),
         Reading::Bool | Reading::Codec => {
-            let raw = match (p.reading, refused) {
+            let raw = match p.reading {
                 // The codec refuses a value its bits cannot hold, naming this field.
-                (Reading::Codec, Some(name)) => {
-                    let name = name.to_string();
-                    quote! {
-                        <#ty as #root::FieldCodec>::try_raw(&#value)
-                            .map_err(|__e| __e.named(#name))?
-                    }
+                Reading::Codec if w.fits_guard => {
+                    let name = w.name.to_string();
+                    w.pass(quote! {
+                        <#ty as #root::FieldCodec>::try_raw(&#value).map_err(|__e| __e.named(#name))
+                    })
                 }
                 _ => quote! { <#ty as #root::FieldCodec>::to_raw(&#value) },
             };
-            if a.u64_raw() {
-                raw
-            } else {
-                quote! { (#raw as #raw_ty) }
-            }
+            resize(raw, 64, a.bits(), root)
         }
-    }
-}
-
-fn widen(raw: TokenStream, a: &Access) -> TokenStream {
-    if a.u64_raw() {
-        raw
-    } else {
-        quote! { #raw as ::core::primitive::u64 }
-    }
-}
-
-/// Whether encode must narrow the body's value to fit: a field narrower than its type.
-pub(super) fn narrowed(body: &Body) -> bool {
-    match body {
-        Body::Packed(p) => match p.reading {
-            Reading::Int | Reading::Codec => p.bits < 64,
-            Reading::Uint(prim) => p.bits < prim,
-            Reading::Bool | Reading::Native(_) => false,
-        },
-        Body::Nested { .. } => false,
-        Body::Repeat { body, .. } => narrowed(body),
     }
 }
 
@@ -559,23 +601,27 @@ pub(super) fn fits_check(
     }
     let width = p.bits;
     let field = name.to_string();
-    let fits = match p.reading {
+    let i128 = quote!(::core::primitive::i128);
+    let (unfit, wide) = match p.reading {
         Reading::Int => {
-            let lo = proc_macro2::Literal::i64_suffixed(-(1i64 << (width - 1)));
-            let hi = proc_macro2::Literal::i64_suffixed((1i64 << (width - 1)) - 1);
-            quote! { (#lo..=#hi).contains(&(#value as ::core::primitive::i64)) }
+            let lo = int_as(-(1i64 << (width - 1)), "i64");
+            let hi = int_as((1i64 << (width - 1)) - 1, "i64");
+            let long = if int_width(&p.ty) == 64 {
+                quote!(#value)
+            } else {
+                quote!(::core::primitive::i64::from(#value))
+            };
+            (quote! { !(#lo..=#hi).contains(&#long) }, quote! { #i128::from(#value) })
         }
-        Reading::Uint(prim) => {
-            let raw = if prim > 64 { quote!(u128) } else { quote!(u64) };
-            quote! { (#value as ::core::primitive::#raw) >> #width == 0 }
-        }
+        Reading::Uint(128) => (quote! { #value >> #width != 0 }, quote! { #value.cast_signed() }),
+        Reading::Uint(_) => (quote! { #value >> #width != 0 }, quote! { #i128::from(#value) }),
         _ => return quote!(),
     };
     quote! {
-        if !(#fits) {
+        if #unfit {
             return ::core::result::Result::Err(#root::EncodeError::Unfit {
                 field: #field,
-                value: #value as ::core::primitive::i128,
+                value: #wide,
                 bits: #width,
             });
         }
@@ -583,6 +629,7 @@ pub(super) fn fits_check(
 }
 
 impl Plan<'_> {
+    /// The body's value, as an expression that may be a binary one.
     pub(super) fn read(&self, body: &Body, at: u64, idx: usize, place: &Place) -> TokenStream {
         match body {
             Body::Packed(p) => {
@@ -590,26 +637,22 @@ impl Plan<'_> {
                 decode_value(p, &access, self.load(&access, place), self.root)
             }
             Body::Nested { ty, bytes, .. } => {
-                let (buf, a, b) = (&place.buf, (at / 8) as usize, (at / 8) as usize + bytes);
+                let (buf, first) = (&place.buf, (at / 8) as usize);
+                let (a, b) = (size(first), size(first + bytes));
+                let root = self.root;
                 if self.internal.0 {
-                    let root = self.root;
                     quote! {
                         <#ty as #root::Layout>::decode_slice(&#buf[#a..#b])
                             .map_err(|__err| __err.rebased(#a))?
                     }
                 } else {
+                    let wire = (first..first + bytes).map(size);
                     let decode = quote! {
-                        <#ty>::decode(
-                            match <&[::core::primitive::u8; #bytes]>::try_from(&#buf[#a..#b]) {
-                                ::core::result::Result::Ok(__sub) => __sub,
-                                ::core::result::Result::Err(_) => &[0u8; #bytes],
-                            },
-                        )
+                        <#ty as #root::Layout>::decode(&[ #(#buf[#wire]),* ])
                     };
                     if !place.hoisted {
                         return decode;
                     }
-                    let root = self.root;
                     let exit = self.decode_error(quote!(__err.rebased(#a)));
                     quote! {
                         match <#root::__private::Fallibility<
@@ -621,18 +664,15 @@ impl Plan<'_> {
                     }
                 }
             }
-            Body::Repeat { .. } if native_leaf(body) => {
-                let off = Literal::usize_unsuffixed((at / 8) as usize);
-                self.read_run(body, quote!(#off), 0, &place.buf)
-            }
-            Body::Repeat { body, len } => {
-                let stride = body.width();
-                let elems = (0..*len).map(|i| self.read(body, at + i as u64 * stride, idx, place));
+            Body::Repeat { body: inner, len } => {
+                let stride = inner.width();
+                let elems = (0..*len).map(|i| self.read(inner, at + i as u64 * stride, idx, place));
                 quote! { [ #(#elems),* ] }
             }
         }
     }
 
+    /// Statements that write `value`, a place, as the body.
     pub(super) fn write(
         &self,
         body: &Body,
@@ -643,8 +683,7 @@ impl Plan<'_> {
         match body {
             Body::Packed(p) => {
                 let access = self.access(at, p, w.idx, w.place);
-                let refused = w.fits_guard.then_some(w.name);
-                let raw = encode_raw(p, &access, value, refused, self.root);
+                let raw = encode_raw(p, &access, value, w, self.root);
                 let guard =
                     if w.fits_guard { fits_check(p, value, w.name, self.root) } else { quote!() };
                 let store = self.store(&access, w.place, raw);
@@ -653,22 +692,24 @@ impl Plan<'_> {
             Body::Nested { ty, bytes, .. } => {
                 // The child writes its own bytes, refusing what its own encode refuses.
                 let (buf, a, root) = (&w.place.buf, (at / 8) as usize, self.root);
-                quote! {
+                let (a, b) = (size(a), size(a + bytes));
+                let value = if w.borrowed { quote!(#value) } else { quote!(&#value) };
+                w.run(quote! {
                     <#ty as #root::Layout>::encode_into(
-                        &#value,
-                        &mut #root::Fixed::new(&mut #buf[#a..#a + #bytes]),
-                    )?;
-                }
+                        #value,
+                        &mut #root::Fixed::new(&mut #buf[#a..#b]),
+                    )
+                })
             }
-            Body::Repeat { .. } if native_leaf(body) => {
-                let off = Literal::usize_unsuffixed((at / 8) as usize);
-                self.write_run(body, quote!(#off), 0, &w.place.buf, value)
-            }
-            Body::Repeat { body, len } => {
-                let stride = body.width();
+            // An array with no element writes nothing, and still reads its value.
+            Body::Repeat { len: 0, .. } => quote! { let _ = #value; },
+            Body::Repeat { body: inner, len } => {
+                let stride = inner.width();
+                let element = Writing { borrowed: false, ..*w };
                 let writes = (0..*len).map(|i| {
-                    let elem = quote! { #value[#i] };
-                    self.write(body, at + i as u64 * stride, w, &elem)
+                    let index = size(i);
+                    let elem = quote! { #value[#index] };
+                    self.write(inner, at + i as u64 * stride, &element, &elem)
                 });
                 quote! { #(#writes)* }
             }
@@ -676,136 +717,10 @@ impl Plan<'_> {
     }
 }
 
-/// Whether a body is an array of scalars, which reads and writes as a run of bytes.
-fn native_leaf(body: &Body) -> bool {
-    match body {
-        Body::Packed(Packed { reading: Reading::Native(_), .. }) => true,
-        Body::Repeat { body, .. } => native_leaf(body),
-        _ => false,
-    }
-}
-
-impl Plan<'_> {
-    /// Reads a scalar array at the byte offset `off`: one copy for bytes, a loop otherwise.
-    fn read_run(
-        &self,
-        body: &Body,
-        off: TokenStream,
-        depth: usize,
-        buf: &TokenStream,
-    ) -> TokenStream {
-        match body {
-            Body::Packed(Packed { reading: Reading::Native(s), .. }) => {
-                self.scalar_at(*s, &off, buf)
-            }
-            Body::Repeat { body: inner, len }
-                if matches!(
-                    **inner,
-                    Body::Packed(Packed { reading: Reading::Native(Prim::U8), .. })
-                ) =>
-            {
-                // A fixed-size subarray of a fixed-size array: the length always matches, so the
-                // fallback is dead code and no panic path or temporary remains.
-                quote! {
-                    match <&[::core::primitive::u8; #len]>::try_from(&#buf[#off..#off + #len]) {
-                        ::core::result::Result::Ok(__run) => *__run,
-                        ::core::result::Result::Err(_) => [0u8; #len],
-                    }
-                }
-            }
-            Body::Repeat { body: inner, .. } => {
-                let i = quote::format_ident!("__i{}", depth);
-                let stride = (inner.width() / 8) as usize;
-                let elem = self.read_run(inner, quote!(__at), depth + 1, buf);
-                quote! {
-                    ::core::array::from_fn(|#i| {
-                        let __at = #off + #i * #stride;
-                        #elem
-                    })
-                }
-            }
-            _ => unreachable!("native_leaf admits only scalar arrays"),
-        }
-    }
-
-    fn scalar_at(&self, s: Prim, off: &TokenStream, buf: &TokenStream) -> TokenStream {
-        match s {
-            Prim::U8 => quote! { #buf[#off] },
-            Prim::I8 => quote! { #buf[#off] as ::core::primitive::i8 },
-            Prim::Bool => quote! { (#buf[#off] != 0) },
-            _ => {
-                let ty = s.ident();
-                let bytes = (0..s.width()).map(|i| quote! { #buf[#off + #i] });
-                self.order().read(&quote!(::core::primitive::#ty), quote!([ #(#bytes),* ]))
-            }
-        }
-    }
-
-    /// Writes a scalar array at the byte offset `off`, as [`read_run`](Self::read_run) reads it.
-    fn write_run(
-        &self,
-        body: &Body,
-        off: TokenStream,
-        depth: usize,
-        buf: &TokenStream,
-        value: &TokenStream,
-    ) -> TokenStream {
-        match body {
-            Body::Packed(Packed { reading: Reading::Native(s), .. }) => match s {
-                Prim::U8 => quote! { #buf[#off] = #value; },
-                Prim::I8 | Prim::Bool => quote! { #buf[#off] = #value as ::core::primitive::u8; },
-                _ => {
-                    let w = s.width();
-                    put(buf, &off, w, &self.order().write(quote!(#value)))
-                }
-            },
-            Body::Repeat { body: inner, len }
-                if matches!(
-                    **inner,
-                    Body::Packed(Packed { reading: Reading::Native(Prim::U8), .. })
-                ) =>
-            {
-                quote! {
-                    if let ::core::result::Result::Ok(__run) =
-                        <&mut [::core::primitive::u8; #len]>::try_from(&mut #buf[#off..#off + #len])
-                    {
-                        *__run = #value;
-                    }
-                }
-            }
-            Body::Repeat { body: inner, len } => {
-                let i = quote::format_ident!("__i{}", depth);
-                let stride = (inner.width() / 8) as usize;
-                let elem = self.write_run(inner, quote!(__at), depth + 1, buf, &quote!(#value[#i]));
-                quote! {
-                    for #i in 0..#len {
-                        let __at = #off + #i * #stride;
-                        #elem
-                    }
-                }
-            }
-            _ => unreachable!("native_leaf admits only scalar arrays"),
-        }
-    }
-}
-
-/// Stores the `[u8; n]` array `bytes` at byte `at` of `buf`.
-///
-/// A fixed-size subarray of a fixed-size array always matches, so unlike `copy_from_slice`, which
-/// a size-optimized build leaves out of line, no length check or panic path remains.
-pub(super) fn put(
-    buf: &TokenStream,
-    at: &TokenStream,
-    n: usize,
-    bytes: &TokenStream,
-) -> TokenStream {
-    quote! {
-        if let ::core::result::Result::Ok(__dst) =
-            <&mut [::core::primitive::u8; #n]>::try_from(&mut #buf[#at..#at + #n])
-        {
-            *__dst = #bytes;
-        }
-    }
+/// Stores the `[u8; n]` array `bytes` at byte `at` of `buf`, each byte to its own index.
+pub(super) fn put(buf: &TokenStream, at: usize, n: usize, bytes: &TokenStream) -> TokenStream {
+    let places = (at..at + n).map(size);
+    quote! { [ #(#buf[#places]),* ] = #bytes; }
 }
 
 pub(super) fn wire_fns(endian: Endian) -> (TokenStream, TokenStream) {
@@ -831,7 +746,7 @@ pub(super) fn wide_mask_of(bits: u32) -> u128 {
 }
 
 fn reg_ones(reg: usize) -> u128 {
-    wide_mask_of(reg as u32 * 8)
+    wide_mask_of(reg_bits(reg))
 }
 
 pub(super) fn win_name(reg: usize) -> &'static str {
@@ -848,14 +763,28 @@ pub(super) fn win_ty(reg: usize) -> syn::Ident {
     syn::Ident::new(win_name(reg), Span::call_site())
 }
 
+/// The low bits of `v` as a literal of the unsigned integer of `reg` bytes: a mask, or bits
+/// to set.
 pub(super) fn win_literal(reg: usize, v: u128) -> Literal {
-    match reg {
-        1 => Literal::u8_suffixed(v as u8),
-        2 => Literal::u16_suffixed(v as u16),
-        4 => Literal::u32_suffixed(v as u32),
-        8 => Literal::u64_suffixed(v as u64),
-        _ => Literal::u128_suffixed(v),
+    hex(v & reg_ones(reg), win_name(reg))
+}
+
+/// `v` as a hexadecimal literal of the type `ty`, a long one's digits grouped in fours.
+pub(crate) fn hex(v: u128, ty: &str) -> Literal {
+    let digits = format!("{v:X}");
+    let mut out = String::from("0x");
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(4) {
+            out.push('_');
+        }
+        out.push(digit);
     }
+    out.push_str(ty);
+    out.parse().expect("hexadecimal digits, grouped, are a literal")
+}
+
+pub(super) fn size(n: usize) -> Literal {
+    int_as(n, "usize")
 }
 
 fn uint_scalar(bits: u32) -> Prim {
@@ -867,25 +796,17 @@ fn uint_scalar(bits: u32) -> Prim {
     }
 }
 
-fn uint_literal(s: Prim, v: u64) -> Literal {
-    match s {
-        Prim::U8 => Literal::u8_suffixed(v as u8),
-        Prim::U16 => Literal::u16_suffixed(v as u16),
-        Prim::U32 => Literal::u32_suffixed(v as u32),
-        _ => Literal::u64_suffixed(v),
-    }
-}
-
 fn scalar_read(s: Prim, offset: usize, buf: &TokenStream, order: &Order) -> TokenStream {
+    let first = size(offset);
     match s {
-        Prim::U8 => quote! { #buf[#offset] },
-        Prim::I8 => quote! { #buf[#offset] as ::core::primitive::i8 },
-        Prim::Bool => quote! { (#buf[#offset] != 0) },
+        Prim::U8 => quote! { #buf[#first] },
+        Prim::I8 => quote! { #buf[#first].cast_signed() },
+        Prim::Bool => quote! { #buf[#first] != 0 },
         _ => {
             let ty = s.ident();
             let ty = quote!(::core::primitive::#ty);
             let bytes = (0..s.width()).map(|i| {
-                let at = offset + i;
+                let at = size(offset + i);
                 quote! { #buf[#at] }
             });
             order.read(&ty, quote!([ #(#bytes),* ]))
@@ -900,9 +821,11 @@ fn scalar_write(
     value: TokenStream,
     order: &Order,
 ) -> TokenStream {
+    let first = size(offset);
     match s {
-        Prim::U8 => quote! { #buf[#offset] = #value; },
-        Prim::I8 | Prim::Bool => quote! { #buf[#offset] = #value as ::core::primitive::u8; },
-        _ => put(buf, &quote!(#offset), s.width(), &order.write(value)),
+        Prim::U8 => quote! { #buf[#first] = #value; },
+        Prim::I8 => quote! { #buf[#first] = #value.cast_unsigned(); },
+        Prim::Bool => quote! { #buf[#first] = ::core::primitive::u8::from(#value); },
+        _ => put(buf, offset, s.width(), &order.write(value)),
     }
 }

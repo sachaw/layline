@@ -1,13 +1,10 @@
 //! Expected positions are worked out by hand from the field widths and bit order.
 
-#[path = "support/mod.rs"]
-mod support;
-
 use layline_codegen::{
     BitOrder, Collection, Container, Count, Endian, Expr, Field, Invalid, Kind, LayoutDef, Len,
     Position, Presence, Scalar, Segment,
 };
-use support::{msg, u, validate_layout, validate_message};
+use layline_test_support::model::{msg, u, validate_layout, validate_message};
 
 fn layout(container: &Container, fields: Vec<Field>) -> LayoutDef {
     LayoutDef::new("L", container.clone(), fields)

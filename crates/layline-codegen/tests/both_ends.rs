@@ -1,9 +1,6 @@
 //! D in the model: a tail anchored to the end, a switch that passes context to its arms, and a
 //! depth bound. What the model accepts, what it refuses and why, and what the emitter writes.
 
-#[path = "support/mod.rs"]
-mod support;
-
 #[cfg(feature = "emit")]
 use layline_codegen::emit::{Module, generate};
 use layline_codegen::{
@@ -12,7 +9,7 @@ use layline_codegen::{
 };
 #[cfg(feature = "emit")]
 use layline_codegen::{Discriminant, Item};
-use support::{msg, u, validate_choice, validate_message};
+use layline_test_support::model::{msg, u, validate_choice, validate_message};
 
 #[cfg(feature = "emit")]
 fn emit_module(module: &Module) -> Result<String, layline_codegen::Error> {

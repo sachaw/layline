@@ -1,12 +1,9 @@
-#[path = "../support/mod.rs"]
-mod support;
-
 use layline_codegen::{
     Absence, Arm, ChoiceDef, Collection, Container, Count, Discriminant, Endian, Expr, Field,
     Invalid, Kind, LayoutDef, Len, MessageDef, Position, Presence, Scalar, Segment,
 };
 
-use support::{field, msg, validate_choice, validate_layout, validate_message};
+use layline_test_support::model::{field, msg, validate_choice, validate_layout, validate_message};
 
 mod bits;
 mod discovered;

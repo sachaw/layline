@@ -43,7 +43,8 @@ pub enum Item {
     Message(MessageDef),
     /// Rust code copied into the output as is, such as accessors, trait impls and constants.
     ///
-    /// Refused if it declares a codec, since the model generates those.
+    /// Refused if it declares a codec, since the model generates those. A name it needs is the
+    /// caller's to import, with a `use` line of the module.
     #[cfg(feature = "walk")]
     Verbatim(proc_macro2::TokenStream),
 }

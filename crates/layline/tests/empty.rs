@@ -4,8 +4,7 @@
 
 use layline::{Message, ParseError};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 #[derive(Debug, Clone, PartialEq, Message)]
 pub struct Ready {}
@@ -119,7 +118,7 @@ fn a_fill_of_empty_messages_refuses_a_byte_it_cannot_consume() {
 fn random_wires_under_an_empty_message_decode_to_it_and_consume_nothing() {
     let mut r = rng::Rng(0x0E77);
     for _ in 0..1024 {
-        let mut wire = vec![0u8; (r.next() % 32) as usize];
+        let mut wire = vec![0u8; (r.word() % 32) as usize];
         r.fill(&mut wire);
         assert_eq!(Ready::decode(&wire), Ok((Ready {}, 0)));
         assert_eq!(Closed::decode(&wire), Ok((Closed, 0)));

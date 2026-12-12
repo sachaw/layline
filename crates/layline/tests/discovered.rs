@@ -2,8 +2,7 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/text.rs"]
-mod codecs;
+use layline_test_support::codecs;
 
 use layline::{Buffer, EncodeError, Message, ParseError, VarCodec};
 use layline_core::num::{Sleb128, Uleb128, unzigzag, zigzag};

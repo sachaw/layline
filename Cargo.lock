@@ -4,19 +4,22 @@ version = 4
 
 [[package]]
 name = "layline"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "layline-codegen",
  "layline-core",
  "layline-derive",
+ "layline-lint-corpus",
+ "layline-test-support",
 ]
 
 [[package]]
 name = "layline-codegen"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "layline",
  "layline-core",
+ "layline-test-support",
  "prettyplease",
  "proc-macro2",
  "quote",
@@ -25,14 +28,14 @@ dependencies = [
 
 [[package]]
 name = "layline-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "layline-derive"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "layline",
  "layline-codegen",
@@ -40,6 +43,42 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "layline-lint-corpus"
+version = "0.8.0"
+dependencies = [
+ "layline",
+ "layline-codegen",
+ "layline-lint-corpus-models",
+ "layline-lint-corpus-plain",
+]
+
+[[package]]
+name = "layline-lint-corpus-models"
+version = "0.8.0"
+dependencies = [
+ "layline-codegen",
+]
+
+[[package]]
+name = "layline-lint-corpus-plain"
+version = "0.8.0"
+dependencies = [
+ "layline-codegen",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "layline-test-support"
+version = "0.8.0"
+dependencies = [
+ "layline",
+ "layline-codegen",
 ]
 
 [[package]]

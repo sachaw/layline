@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use layline_codegen::{
     ChoiceDef, Container, DispatchDef, Endian, Field, Invalid, Item, Kind, LayoutDef, MessageDef,
     Scalar, Segment, validate,

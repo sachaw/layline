@@ -198,9 +198,8 @@ pub struct Overlay {
     pub span: Span,
 }
 
-/// `#[layout(.., internal)]` makes `decode` always fallible.
-///
-/// The derive cannot tell whether a nested type's decode can fail. Only generated code uses this.
+/// `#[layout(.., internal)]`: a message's hidden block, which implements `Block` in place of
+/// `Layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Internal(pub bool);
 

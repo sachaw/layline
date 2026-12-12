@@ -1,19 +1,20 @@
 //! A self-delimiting value: a `VarCodec`, a nested message, or text.
 
 use proc_macro2::{Literal, TokenStream};
-use quote::quote;
+use quote::{format_ident, quote};
 
 use super::body::{Bind, Item, Own, Walk};
-use super::cursor::{consumed_nothing, take};
+use super::cursor::moving;
 use super::env::Env;
 use super::eval::{argument, blamed};
 use super::patch::{Target, derived_value, fits};
 use super::prefix::Prefix;
+use super::recursion::held_ty;
 use super::table::{Row, deferred_type, span_of_kind};
-use super::text::{text_decode, text_unpad, text_write};
+use super::text::{text_codec, text_write};
 use crate::model::Ty;
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{Derived, doc_attr, kind_ty, path};
 use crate::{Error, Expr, Kind, Len, Root, Segment};
 
@@ -25,88 +26,46 @@ pub(super) struct WithCtx {
     pub(super) encode: TokenStream,
 }
 
-/// `let (__e, __used) = ..;`: read a self-delimiting value from the rest of the body.
+/// A self-delimiting value read from the rest of the body, as an expression.
 ///
 /// `what` names the value in errors.
 pub(super) fn discovered_read(
     kind: &Kind,
-    what: &str,
+    (what, owner): (&str, &str),
     ctx: Option<&WithCtx>,
     root: &Root,
 ) -> Result<TokenStream, Error> {
     let Prelude { boxed, .. } = root.prelude();
     match kind {
         Kind::Msg { ty, boxed: b, .. } => {
-            let p = path(ty);
-            let carry = b.then(|| quote! { let __e = #boxed::new(__e); });
+            let p = held_ty(ty, owner);
             let stated = ctx.map_or_else(|| quote!(()), |c| c.decode.clone());
-            Ok(quote! {
-                let (__e, __used) =
-                    <#p as #root::Message>::decode_in_stream(
-                        &__body[__at..],
-                        __depth + 1,
-                        __origin + __at,
-                        #stated,
-                    )
-                        .map_err(|__err| __err.rebased(__at))?;
-                #carry
-            })
+            let read = quote!(__r.message::<#p>(__depth, #stated)?);
+            Ok(if *b { quote!(#boxed::new(#read)) } else { read })
         }
         Kind::Var { ty } => {
             let p = path(ty);
-            Ok(quote! {
-                let (__e, __used) = <#p as #root::VarCodec>::decode(&__body[__at..])
-                    .map_err(|__e| match __e.rebased(__at) {
-                        #root::ParseError::Malformed { at, .. } => {
-                            #root::ParseError::Malformed { field: #what, at }
-                        }
-                        __other => __other,
-                    })?;
-            })
+            Ok(quote!(__r.var::<#p>(#what)?))
         }
         Kind::Text { len: Len::Until { terminator }, codec } => {
             let term = Literal::u8_unsuffixed(*terminator);
-            let decode = text_decode(codec, what, root);
-            Ok(quote! {
-                let (__e, __used) = {
-                    let __rest = &__body[__at..];
-                    let __end = __rest
-                        .iter()
-                        .position(|__b| *__b == #term)
-                        .ok_or(#root::ParseError::Malformed { field: #what, at: __at })?;
-                    let __s = &__rest[..__end];
-                    (#decode, __end + 1)
-                };
-            })
+            let codec = text_codec(codec, root);
+            Ok(quote!(__r.text_until::<#codec>(#term, #what)?))
         }
         Kind::Text { len: len @ Len::Prefix { .. }, codec } => {
-            let read = Prefix::of_len(len).expect("a prefix length").read(what, root);
-            let bytes = take(&quote!(__n), root);
-            let decode = text_decode(codec, what, root);
+            let n = Prefix::of_len(len).expect("a prefix length").read(what, root);
+            let codec = text_codec(codec, root);
             Ok(quote! {
-                let (__e, __used) = {
-                    let __from = __at;
-                    #read
-                    let __s = #bytes;
-                    let __e = #decode;
-                    let __used = __at + __n - __from;
-                    __at = __from;
-                    (__e, __used)
-                };
+                {
+                    let __len = #n;
+                    __r.text::<#codec>(__len, #what)?
+                }
             })
         }
         Kind::Text { len: Len::Bytes(n), codec } => {
-            let lit = Literal::usize_unsuffixed(*n);
-            let bytes = take(&quote!(#lit), root);
-            let decode = text_decode(codec, what, root);
-            let unpad = text_unpad();
-            Ok(quote! {
-                let (__e, __used) = {
-                    let __s = #bytes;
-                    #unpad
-                    (#decode, #lit)
-                };
-            })
+            let lit = int(*n);
+            let codec = text_codec(codec, root);
+            Ok(quote!(__r.text_padded::<#codec>(#lit, #what)?))
         }
         Kind::Text { len, .. } => Err(Error::Refused(format!(
             "text element with length {len:?} does not delimit itself. \
@@ -127,49 +86,33 @@ pub(super) fn value_read(
 ) -> Result<TokenStream, Error> {
     let ident = ident(field);
     match kind {
-        Kind::Text { len: len @ (Len::Field { .. } | Len::Prefix { .. }), codec } => {
-            let decode = text_decode(codec, field, root);
-            let (n, by) = match len {
-                Len::Field { by, cap, .. } => {
-                    (env.size_n(owner, "#[len]", by, *cap)?, super::eval::blamed(by, field))
-                }
-                _ => (Prefix::of_len(len).expect("a prefix length").read(field, root), field),
-            };
+        Kind::Text { len: Len::Field { by, cap, .. }, codec } => {
+            let codec = text_codec(codec, root);
+            let n = env.size_n(owner, "#[len]", by, *cap)?;
             Ok(quote! {
-                #n
-                let __end = __at
-                    .checked_add(__n)
-                    .ok_or(#root::ParseError::Malformed { field: #by, at: __at })?;
                 let #ident = {
-                    let __s = __body.get(__at..__end).ok_or(#root::ParseError::Short {
-                        need_bytes: __end,
-                        got_bytes: __body.len(),
-                        at: __at,
-                    })?;
-                    #decode
+                    #n
+                    __r.text::<#codec>(__n, #field)?
                 };
-                __at = __end;
             })
         }
         Kind::Text { len: Len::Fill, codec } => {
-            let decode = text_decode(codec, field, root);
+            let codec = text_codec(codec, root);
+            Ok(quote! { let #ident = __r.text::<#codec>(__r.remaining(), #field)?; })
+        }
+        Kind::Var { .. } => {
+            let read = discovered_read(kind, (field, owner), ctx, root)?;
+            let read = moving(&quote! { let __e = #read; }, field);
             Ok(quote! {
                 let #ident = {
-                    let __s = &__body[__at..];
-                    #decode
+                    #read
+                    __e
                 };
-                __at = __body.len();
             })
         }
-        Kind::Msg { .. } | Kind::Var { .. } | Kind::Text { .. } => {
-            let read = discovered_read(kind, field, ctx, root)?;
-            let empty = matches!(kind, Kind::Var { .. }).then(|| consumed_nothing(field, root));
-            Ok(quote! {
-                #read
-                #empty
-                let #ident = __e;
-                __at += __used;
-            })
+        Kind::Msg { .. } | Kind::Text { .. } => {
+            let read = discovered_read(kind, (field, owner), ctx, root)?;
+            Ok(quote! { let #ident = #read; })
         }
         other => Err(Error::Refused(format!(
             "`{field}`: a value segment must be self-delimiting, and {other:?} has a fixed width"
@@ -182,7 +125,7 @@ fn value_write_derived(
     field: &str,
     kind: &Kind,
     d: &Derived,
-    own: Own,
+    own: Own<'_>,
     root: &Root,
 ) -> Result<TokenStream, Error> {
     let Kind::Var { ty } = kind else {
@@ -199,14 +142,14 @@ fn value_write_derived(
             #fits
             let __derived = <#p as #root::WireInt>::from_i64(#n);
             <#p as #root::VarCodec>::encode(&__derived, out)
-                .map_err(|__e| __e.named(#field))?;
+                .map_err(|__error| __error.named(#field))?;
         }
     })
 }
 
 /// Encode a self-delimiting value, given by value as `held` and by reference as `by_ref`.
 pub(super) fn value_write(
-    field: &str,
+    (field, owner): (&str, &str),
     kind: &Kind,
     held: TokenStream,
     by_ref: TokenStream,
@@ -218,12 +161,12 @@ pub(super) fn value_write(
             let p = path(ty);
             Ok(quote! {
                 <#p as #root::VarCodec>::encode(#by_ref, out)
-                    .map_err(|__e| __e.named(#field))?;
+                    .map_err(|__error| __error.named(#field))?;
             })
         }
         Kind::Msg { ty, .. } => {
             // `&Box<T>` coerces to `&T`.
-            let p = path(ty);
+            let p = held_ty(ty, owner);
             let stated = match ctx {
                 Some(WithCtx { encode, .. }) => quote!(#encode),
                 None => quote!(()),
@@ -248,10 +191,10 @@ impl Walk<'_> {
         &self,
         kind: &Kind,
         field: &str,
-        own: Own,
+        own: Own<'_>,
     ) -> Result<Option<WithCtx>, Error> {
         let Kind::Msg { ty, with, .. } = kind else { return Ok(None) };
-        let p = path(ty);
+        let p = held_ty(ty, self.owner);
         let root = self.root;
         self.ctx_of(&quote!(<#p as #root::Message>::Ctx), field, with, own)
     }
@@ -266,7 +209,7 @@ impl Walk<'_> {
         ctx: &TokenStream,
         field: &str,
         with: &[Expr],
-        own: Own,
+        own: Own<'_>,
     ) -> Result<Option<WithCtx>, Error> {
         if with.is_empty() {
             return Ok(None);
@@ -280,14 +223,12 @@ impl Walk<'_> {
                 let look = |name: &str, want| self.env.read(owner, "#[with]", name, want);
                 let (value, ty) = argument(arg, &look, root)?;
                 let blamed = blamed(arg, field);
-                let refuse = quote!(#root::ParseError::Malformed { field: #blamed, at: __at });
-                read.push(match ty {
-                    Ty::Int => quote!(#root::__private::value::narrow(#value).ok_or(#refuse)?),
-                    Ty::Bool => quote!(#value.ok_or(#refuse)?),
-                    Ty::Real => {
-                        quote!(#root::__private::value::real::narrow(#value).ok_or(#refuse)?)
-                    }
-                });
+                let value = match ty {
+                    Ty::Int => quote!(#root::__private::value::narrow(#value)),
+                    Ty::Bool => value,
+                    Ty::Real => quote!(#root::__private::value::real::narrow(#value)),
+                };
+                read.push(quote!(__r.need(#value, #blamed)?));
                 continue;
             };
             if self.is_param(name) {
@@ -315,7 +256,7 @@ impl Walk<'_> {
         ctx: &TokenStream,
         field: &str,
         with: &[Expr],
-        own: Own,
+        own: Own<'_>,
     ) -> Result<TokenStream, Error> {
         let root = self.root;
         let mut held = Vec::new();
@@ -350,10 +291,12 @@ impl Walk<'_> {
                 });
                 continue;
             }
-            let value = own.get(name);
             held.push(match self.env.argument(name) {
-                Some((_, true)) => quote!(#root::__private::WireFlag::to_flag(&#value)),
-                _ => value,
+                Some((_, true)) => {
+                    let flag = own.by_ref(name);
+                    quote!(#root::__private::WireFlag::to_flag(#flag))
+                }
+                _ => own.value(name),
             });
         }
         Ok(quote!(#ctx::new(#(#held),*)))
@@ -362,7 +305,7 @@ impl Walk<'_> {
     pub(super) fn value(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
         last: bool,
     ) -> Result<(), Error> {
@@ -395,7 +338,7 @@ impl Walk<'_> {
         let write = match self.derived.iter().find(|(df, _)| df == field) {
             Some((_, d)) => value_write_derived(field, kind, d, own, self.root)?,
             None => value_write(
-                field,
+                (field, self.owner),
                 kind,
                 own.get(field),
                 own.by_ref(field),
@@ -408,9 +351,10 @@ impl Walk<'_> {
             Kind::Text { len: Len::Field { by, .. }, .. }
                 if !self.writes(|d| matches!(d, Derived::TextLen { of, .. } if of == field)) =>
             {
-                let check = self.agree(own, field, quote!(out.len() - __text_start), by)?;
+                let start = format_ident!("__start_{}", field);
+                let check = self.agree(own, field, quote!(out.since(#start).len()), by)?;
                 quote! {
-                    let __text_start = out.len();
+                    let #start = out.len();
                     #write
                     #check
                 }

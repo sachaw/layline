@@ -1,0 +1,12 @@
+[package]
+name = "layline-test-support"
+description = "What more than one layline test target uses."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+layline = { path = "../layline" }
+layline-codegen = { path = "../layline-codegen" }

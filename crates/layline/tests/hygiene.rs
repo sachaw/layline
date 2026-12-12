@@ -51,36 +51,24 @@ pub struct Body {
 /// A field type in the declaration resolves in the consumer's scope.
 /// The field types here are paths that avoid the shadows (`i16`, `alloc::vec::Vec`,
 /// `::core::option::Option`).
-#[allow(dead_code, unused_imports, non_camel_case_types)]
 mod shadowed {
     use layline::{Dispatch, Layout, Message};
 
-    pub enum Shadow {
-        Ok,
-        Err,
-        Some,
-        None,
-    }
-    pub use Shadow::*;
-    pub struct Vec;
-    pub struct Box;
-    pub struct String;
-    pub struct Result;
-    pub struct Option;
-    pub struct usize;
-    pub struct u8;
-    pub struct u16;
-    pub struct u32;
-    pub struct u64;
-    pub struct i64;
-    pub struct bool;
-    pub struct str;
-    pub trait TryFrom {}
-    pub trait Extend {}
-    pub trait From {}
-    pub trait Into {}
-    pub trait Default {}
-    pub trait Iterator {}
+    pub struct Taken;
+    pub trait Held {}
+    impl Held for Taken {}
+    use {
+        Held as Default, Held as Extend, Held as From, Held as Into, Held as Iterator,
+        Held as TryFrom, Taken as Box, Taken as Err, Taken as None, Taken as Ok, Taken as Option,
+        Taken as Result, Taken as Some, Taken as String, Taken as Vec, Taken as bool, Taken as i64,
+        Taken as str, Taken as u32, Taken as u64, Taken as usize, Taken as u8, Taken as u16,
+    };
+    const _: [Taken; 17] = [
+        Box, Err, None, Ok, Option, Result, Some, String, Vec, bool, i64, str, u32, u64, usize, u8,
+        u16,
+    ];
+    const _: fn() = held::<Taken>;
+    fn held<T: Default + Extend + From + Into + Iterator + TryFrom>() {}
 
     #[derive(Debug, Clone, PartialEq, Layout)]
     #[layout(bytes = 4)]
@@ -259,6 +247,9 @@ mod shadowed {
         let (r, used) = Rest::decode(&[1, 2, 3, 4, 5]).unwrap();
         assert_eq!((r.rest, used), (alloc::vec![2, 3, 4, 5], 5));
 
+        let (bits, _) = Bits::decode(&[0b0000_0010, 0, 0, 0, 0]).unwrap();
+        assert_eq!((bits.kind, bits.seq, bits.scale), (0, ::core::option::Option::None, 0.0));
+
         let frame = Frame::Ping(Ping { seq: -5 });
         let mut room = [0u8; 2];
         let mut out = layline::Fixed::new(&mut room);
@@ -275,34 +266,22 @@ mod shadowed {
 
 /// `u8` and `u16` stay unshadowed: a `#[checksum]` field and a `FieldCodec` newtype are of those types.
 /// `u32`, `u64` and `i64` are shadowed; only the expansion writes them.
-#[allow(dead_code, unused_imports, non_camel_case_types)]
 mod types {
     use layline::{FieldCodec, Message};
 
-    pub enum Shadow {
-        Ok,
-        Err,
-        Some,
-        None,
-    }
-    pub use Shadow::*;
-    pub struct Vec;
-    pub struct Box;
-    pub struct String;
-    pub struct Result;
-    pub struct Option;
-    pub struct usize;
-    pub struct u32;
-    pub struct u64;
-    pub struct i64;
-    pub struct bool;
-    pub struct str;
-    pub trait TryFrom {}
-    pub trait Extend {}
-    pub trait From {}
-    pub trait Into {}
-    pub trait Default {}
-    pub trait Iterator {}
+    pub struct Taken;
+    pub trait Held {}
+    impl Held for Taken {}
+    use {
+        Held as Default, Held as Extend, Held as From, Held as Into, Held as Iterator,
+        Held as TryFrom, Taken as Box, Taken as Err, Taken as None, Taken as Ok, Taken as Option,
+        Taken as Result, Taken as Some, Taken as String, Taken as Vec, Taken as bool, Taken as i64,
+        Taken as str, Taken as u32, Taken as u64, Taken as usize,
+    };
+    const _: [Taken; 15] =
+        [Box, Err, None, Ok, Option, Result, Some, String, Vec, bool, i64, str, u32, u64, usize];
+    const _: fn() = held::<Taken>;
+    fn held<T: Default + Extend + From + Into + Iterator + TryFrom>() {}
 
     #[derive(Debug, Clone, PartialEq, Message)]
     #[message(endian = be)]

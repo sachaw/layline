@@ -3,8 +3,7 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/text.rs"]
-mod codecs;
+use layline_test_support::codecs;
 
 use layline::{Layout, Message, ParseError};
 use layline_core::num::Uleb128;

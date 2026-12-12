@@ -141,6 +141,12 @@ impl<'a, const MSB: bool> BitReader<'a, MSB> {
         self.at as usize
     }
 
+    /// Whole bytes read so far.
+    #[must_use]
+    pub const fn byte(&self) -> usize {
+        self.position() / 8
+    }
+
     /// Bytes touched so far, counting a partly read byte.
     #[must_use]
     pub const fn bytes_consumed(&self) -> usize {

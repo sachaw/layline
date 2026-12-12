@@ -4,16 +4,13 @@
 
 #![cfg(feature = "emit")]
 
-#[path = "support/mod.rs"]
-mod support;
-
 use layline_codegen::Item;
 use layline_codegen::emit::{Module, generate};
 use layline_codegen::{
     Arm, ChoiceDef, Collection, Count, Discriminant, Expr, Field, Kind, Len, Presence, Scalar,
     Segment,
 };
-use support::msg;
+use layline_test_support::model::msg;
 
 fn item(name: &str, segments: Vec<Segment>) -> Item {
     Item::Message(msg(name, segments))
@@ -186,8 +183,8 @@ fn an_open_catalogue_is_its_own_way_out() {
 }
 
 #[test]
-fn an_indirect_cycle_that_rust_cannot_size_is_refused() {
-    let why = refusal(vec![
+fn an_indirect_cycle_is_boxed_where_it_closes() {
+    let src = emit_module(&module(vec![
         item(
             "A",
             vec![
@@ -198,7 +195,6 @@ fn an_indirect_cycle_that_rust_cannot_size_is_refused() {
                         Expr::name("n"),
                         Expr::int(0x01),
                     )),
-                    // `Option<B>` stores `B` inline, so it does not break the size cycle.
                     field: Field::new(
                         "b",
                         Kind::Msg { ty: "B".into(), boxed: false, with: Vec::new() },
@@ -223,9 +219,10 @@ fn an_indirect_cycle_that_rust_cannot_size_is_refused() {
                 },
             ],
         ),
-    ]);
-    assert!(why.contains("`A` -> `B` -> `A` contains itself without indirection"), "{why}");
-    assert!(why.contains("`Box<T>`"), "the fix: {why}");
+    ]))
+    .expect("the generator boxes one edge of the cycle");
+    assert!(src.contains("pub b: Option<B>"), "{src}");
+    assert!(src.contains("pub a: Option<Box<A>>"), "the edge back to `A`:\n{src}");
 }
 
 #[test]
@@ -280,7 +277,7 @@ fn a_sequence_is_its_own_indirection() {
     )];
     let src = emit_module(&module(items)).expect("a self-referencing sequence emits");
     assert!(src.contains("pub children: Vec<Node>"), "{src}");
-    assert!(src.contains("<Node as ::layline::Message>::decode_in_stream"), "{src}");
+    assert!(src.contains("__r.message::<Self>("), "{src}");
     // The length field bounds the sequence, so the message is not open-ended.
     assert!(src.contains("const OPEN_ENDED: bool = false;"), "{src}");
 }
@@ -465,7 +462,7 @@ fn a_cycle_of_three_lowers_to_three_items_and_stops() {
     for name in ["pub struct A", "pub struct B", "pub struct C"] {
         assert_eq!(src.matches(name).count(), 1, "exactly one {name}:\n{src}");
     }
-    assert!(src.contains("<B as ::layline::Message>::decode_in_stream"), "{src}");
-    assert!(src.contains("<C as ::layline::Message>::decode_in_stream"), "{src}");
-    assert!(src.contains("<A as ::layline::Message>::decode_in_stream"), "{src}");
+    assert!(src.contains("__r.message::<B>("), "{src}");
+    assert!(src.contains("__r.message::<C>("), "{src}");
+    assert!(src.contains("__r.message::<A>("), "{src}");
 }

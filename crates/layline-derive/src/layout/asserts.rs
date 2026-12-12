@@ -1,10 +1,12 @@
 //! `#[magic]`, `#[checksum]` and `#[range]`: checked on decode and written on encode.
 
 use proc_macro2::{Literal, TokenStream};
-use quote::{format_ident, quote, quote_spanned};
+use quote::{quote, quote_spanned};
 
+use layline_codegen::__derive::int_as;
 use layline_codegen::Root;
 
+use super::access::size;
 use super::{Body, Item, Plan, Prim, Reading, body_ty};
 
 struct MagicAt {
@@ -358,8 +360,7 @@ impl Plan<'_> {
             .iter()
             .map(|r| {
                 let field = r.field.to_string();
-                let (lo, hi) =
-                    (Literal::i64_suffixed(r.lo as i64), Literal::i64_suffixed(r.hi as i64));
+                let (lo, hi) = (int_as(r.lo, "i64"), int_as(r.hi, "i64"));
                 quote! { #root::table::RangeDef::new(#field, #lo, #hi) }
             })
             .collect()
@@ -398,14 +399,9 @@ impl Plan<'_> {
             .map(|c| {
                 let (algo, field) = (&c.algorithm, &c.field);
                 let ty = self.field_ty(field);
-                let assert = format_ident!("__layline_checksum_fits_{}_{}", self.ident, field);
                 let spanned = layline_codegen::__derive::respan(root, field.span());
                 quote_spanned! {field.span()=>
-                    const _: () = {
-                        #[allow(non_snake_case)]
-                        fn #assert<A: #spanned::__private::ChecksumFits<T>, T>() {}
-                        let _ = #assert::<#algo, #ty>;
-                    };
+                    const _: () = #spanned::__private::must::checksum_fits::<#algo, #ty>();
                 }
             })
             .collect()
@@ -422,8 +418,8 @@ impl Plan<'_> {
     pub(super) fn magic_checks(&self, owned: &TokenStream) -> TokenStream {
         let root = self.root;
         let checks = self.asserts.magic.iter().enumerate().map(|(i, m)| {
-            let (at, field) = (m.at, &m.field);
-            let end = m.at + m.bytes.len();
+            let (at, field) = (size(m.at), &m.field);
+            let end = size(m.at + m.bytes.len());
             quote! {
                 if wire[#at..#end] != *#owned::__LAYLINE_MAGIC[#i] {
                     return ::core::result::Result::Err(#root::ParseError::Magic {
@@ -445,11 +441,12 @@ impl Plan<'_> {
         let checks = self.asserts.range.iter().map(|r| {
             let name = r.field.to_string();
             let read = field_of(&r.field);
-            let (lo, hi) = (Literal::i64_suffixed(r.lo as i64), Literal::i64_suffixed(r.hi as i64));
+            let (lo, hi) = (int_as(r.lo, "i64"), int_as(r.hi, "i64"));
             quote! {
                 {
+                    let __field = #read;
+                    let __got = #root::WireInt::to_i64(&__field);
                     // `contains` avoids `clippy::manual_range_contains` in user code.
-                    let __got = #root::WireInt::to_i64(&(#read));
                     if !(#lo..=#hi).contains(&__got) {
                         return ::core::result::Result::Err(#root::ParseError::OutOfRange {
                             field: #name,
@@ -468,6 +465,7 @@ impl Plan<'_> {
     pub(super) fn flag_checks(&self, buf: &TokenStream) -> TokenStream {
         let root = self.root;
         let checks = self.asserts.flags.iter().map(|(name, at)| {
+            let at = size(*at);
             quote! {
                 if #buf[#at] > 1 {
                     return ::core::result::Result::Err(#root::ParseError::Malformed {
@@ -483,11 +481,11 @@ impl Plan<'_> {
     pub(super) fn range_guards(&self) -> TokenStream {
         let root = self.root;
         let guards = self.asserts.range.iter().map(|r| {
-            let field = &r.field;
-            let name = field.to_string();
-            let (lo, hi) = (Literal::i64_suffixed(r.lo as i64), Literal::i64_suffixed(r.hi as i64));
+            let held = self.held(&r.field);
+            let name = r.field.to_string();
+            let (lo, hi) = (int_as(r.lo, "i64"), int_as(r.hi, "i64"));
             quote! {
-                #root::EncodeError::range(#name, #root::WireInt::to_i64(&self.#field), #lo, #hi)?;
+                #root::EncodeError::range(#name, #root::WireInt::to_i64(&#held), #lo, #hi)?;
             }
         });
         quote! { #(#guards)* }
@@ -504,8 +502,9 @@ impl Plan<'_> {
             let want = fold_over(&c.algorithm, &c.runs, quote!(wire), root);
             quote! {
                 {
+                    let __field = #read;
                     let __want = #root::WireInt::to_i64(&#want);
-                    let __got = #root::WireInt::to_i64(&(#read));
+                    let __got = #root::WireInt::to_i64(&__field);
                     if __want != __got {
                         return ::core::result::Result::Err(#root::ParseError::Checksum {
                             field: #name,
@@ -522,7 +521,7 @@ impl Plan<'_> {
     pub(super) fn magic_writes(&self) -> TokenStream {
         let writes = self.asserts.magic.iter().map(|m| {
             let (at, bytes) = (m.at, &m.bytes);
-            super::access::put(&quote!(__out), &quote!(#at), bytes.len(), &quote!([ #(#bytes),* ]))
+            super::access::put(&quote!(__out), at, bytes.len(), &quote!([ #(#bytes),* ]))
         });
         quote! { #(#writes)* }
     }
@@ -530,16 +529,15 @@ impl Plan<'_> {
     pub(super) fn checksum_writes(&self) -> TokenStream {
         let root = self.root;
         let clear = self.asserts.check.iter().map(|c| {
-            let (at, end) = (c.at, c.at + c.width);
+            let (at, end) = (size(c.at), size(c.at + c.width));
             quote! { __out[#at..#end].fill(0); }
         });
         let writes = self.asserts.check.iter().map(|c| {
             let value = fold_over(&c.algorithm, &c.runs, quote!(__out), root);
             let ty = self.field_ty(&c.field);
-            let at = c.at;
             let put = super::access::put(
                 &quote!(__out),
-                &quote!(#at),
+                c.at,
                 c.width,
                 &self.order().write(quote!(__ck)),
             );
@@ -563,6 +561,7 @@ fn fold_over(
     let slices: Vec<TokenStream> = runs
         .iter()
         .map(|&(a, b)| {
+            let (a, b) = (size(a), size(b));
             quote! { &#buf[#a..#b] }
         })
         .collect();

@@ -66,6 +66,12 @@ impl Root {
         &self.path
     }
 
+    /// The prelude spelling.
+    #[must_use]
+    pub fn spelling(&self) -> Spelling {
+        self.spelling
+    }
+
     fn is_default(&self) -> bool {
         self.path.to_token_stream().to_string()
             == Self::default().path.to_token_stream().to_string()

@@ -7,8 +7,7 @@
 
 use layline::{Choice, EncodeError, Layout, Message, ParseError, Stated};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// The flags byte: the payload's byte order in its top bit.
 #[derive(Layout, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -303,10 +302,10 @@ fn random_bytes_decode_to_what_encodes_back() {
     let mut r = rng::Rng(0xD3_0000_0000_0001);
     let mut whole = 0;
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; (r.next() % 48) as usize];
+        let mut buf = vec![0u8; (r.word() % 48) as usize];
         r.fill(&mut buf);
         if let Some(b) = buf.first_mut() {
-            *b = (r.next() % 3) as u8;
+            *b = (r.word() % 3) as u8;
         }
         if buf.len() > 7 {
             buf[1..4].fill(0);

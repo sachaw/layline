@@ -1,94 +1,12 @@
 //! An object that holds itself, from `layline-codegen`'s model, as OpenWire's does: the
 //! emitted source compiles, its constants are searched across the cycle, and `depth` bounds it.
-//! `support/emitted_nested.rs` is the generator's output, and a test keeps it current.
+//! `layline-lint-corpus` generates the source when it builds.
 
 #![cfg(feature = "derive")]
 
-use layline::{Message, Stated};
-use layline_codegen::emit::{Module, generate};
-use layline_codegen::{
-    Arm, ChoiceDef, Collection, Count, Discriminant, Endian, Expr, Field, Item, Kind, MessageDef,
-    Presence, Scalar, Segment,
-};
+use layline::{Message, ParseError, Stated};
 
-include!("support/emitted_nested.rs");
-
-const EMITTED: &str = "support/emitted_nested.rs";
-
-fn held(ty: &str, boxed: bool) -> Kind {
-    Kind::Msg { ty: ty.into(), boxed, with: Vec::new() }
-}
-
-/// The module `support/emitted_nested.rs` holds.
-fn objects() -> Module {
-    let be = |m: MessageDef| Item::Message(m.with_endian(Endian::Be));
-    Module::new(vec![
-        be(MessageDef::new(
-            "Object",
-            vec![
-                Segment::Block(vec![Field::new("kind", Kind::Scalar(Scalar::U(8))).with_stated()]),
-                Segment::switch("body", Discriminant::Field(Expr::name("kind")), "Body", None),
-            ],
-        )
-        .with_depth(16)),
-        Item::Choice(
-            ChoiceDef::new(
-                "Body",
-                vec![
-                    Arm::new(
-                        110,
-                        "MessageId",
-                        vec![Segment::value("inner", held("MessageId", true))],
-                    ),
-                    Arm::new(
-                        120,
-                        "ConnectionId",
-                        vec![Segment::Block(vec![Field::new(
-                            "value",
-                            Kind::Scalar(Scalar::I(64)),
-                        )])],
-                    ),
-                ],
-            )
-            .with_endian(Endian::Be),
-        ),
-        be(MessageDef::new(
-            "Nested",
-            vec![Segment::opt(Presence::Prefix, Field::new("object", held("Object", true)))],
-        )),
-        be(MessageDef::new(
-            "NullArray",
-            vec![
-                Segment::repeat(
-                    "items",
-                    held("Nested", false),
-                    Count::Prefix { repr: Scalar::I(16), cap: None },
-                    None,
-                    Collection::Vec,
-                )
-                .with_presence(Presence::Prefix),
-            ],
-        )),
-        be(MessageDef::new(
-            "MessageId",
-            vec![
-                Segment::value("path", held("NullArray", false)),
-                Segment::value("producer_id", held("Nested", false)),
-            ],
-        )),
-    ])
-}
-
-#[test]
-fn the_committed_source_is_what_the_generator_emits() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(EMITTED);
-    let source = generate(&objects()).expect("the module emits").source;
-    if std::env::var_os("LAYLINE_BLESS").is_some() {
-        std::fs::write(&path, &source).expect("write the emitted source");
-    }
-    let committed = std::fs::read_to_string(&path).expect("read the emitted source");
-    assert_eq!(committed, source, "stale: rerun with LAYLINE_BLESS=1");
-}
+use layline_lint_corpus::nested::*;
 
 fn object(body: Body) -> Nested {
     Nested { object: Some(Box::new(Object { kind: Stated::default(), body })) }

@@ -1,7 +1,6 @@
 //! Raw identifiers name fields, references, overlays and arms as the plain names would.
 
 #![cfg(feature = "derive")]
-#![allow(non_camel_case_types)]
 
 use layline::{FieldCodec, Layout};
 
@@ -36,9 +35,9 @@ mod message {
     #[message(closed)]
     pub enum Body {
         #[value(1)]
-        r#struct(u8),
+        r#Struct(u8),
         #[value(2)]
-        r#enum(u16),
+        r#Enum(u16),
     }
 
     #[derive(Debug, Clone, PartialEq, Message)]
@@ -54,7 +53,7 @@ mod message {
     #[test]
     fn a_message_with_raw_names_round_trips() {
         let packet =
-            Packet { r#type: 2, r#match: Body::r#enum(0x0102), r#in: 3, r#loop: vec![7, 8, 9] };
+            Packet { r#type: 2, r#match: Body::r#Enum(0x0102), r#in: 3, r#loop: vec![7, 8, 9] };
         let wire = packet.encode().unwrap();
         assert_eq!(wire, [2, 0x02, 0x01, 3, 7, 8, 9]);
         assert_eq!(Packet::decode(&wire).expect("decodes"), (packet, wire.len()));

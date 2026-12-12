@@ -8,8 +8,7 @@ use layline::{Fixed, Layout, Message, Overflow};
 
 type Crc16Ccitt = Crc<u16, 0x1021, 0xFFFF, 0x0000, false>;
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// Random wires per type, and the longest wire.
 const WIRES: usize = 4096;
@@ -23,7 +22,7 @@ fn survives<T: Message<Ctx = ()> + PartialEq + core::fmt::Debug>(seed: u64) -> u
     let mut r = rng::Rng(seed);
     let mut decoded = 0usize;
     for i in 0..WIRES {
-        let len = (r.next() as usize) % (LONGEST + 1);
+        let len = (r.word() as usize) % (LONGEST + 1);
         let mut wire = vec![0u8; len];
         r.fill(&mut wire);
         let Ok((value, used)) = T::decode(&wire) else { continue };

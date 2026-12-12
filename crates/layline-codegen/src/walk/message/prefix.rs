@@ -6,9 +6,9 @@
 use proc_macro2::{Ident, Literal, TokenStream};
 use quote::{format_ident, quote};
 
-use super::cursor::{cap_guard, take};
 use super::table::Row;
 use crate::root::Prelude;
+use crate::walk::tokens::int;
 use crate::walk::{row, scalar_ty};
 use crate::{Count, Len, Root, Scalar};
 
@@ -52,26 +52,40 @@ impl Prefix {
     }
 
     fn width(self) -> Literal {
-        Literal::usize_unsuffixed((self.repr.bits() / 8) as usize)
+        int((self.repr.bits() / 8) as usize)
     }
 
-    /// `let __n = ..;`: read the prefix at the cursor and move past it. A negative number, or one
-    /// past the cap, is `Malformed` naming `field`.
+    /// The prefix at the cursor, as a `usize`, moving past it. A negative number, or one past
+    /// the cap, is `Malformed` naming `field`.
     pub(super) fn read(self, field: &str, root: &Root) -> TokenStream {
-        let Prelude { some, .. } = root.prelude();
-        let (ty, width) = (scalar_ty(self.repr), self.width());
-        let bytes = take(&quote!(#width), root);
-        let cap = cap_guard(self.cap, field, root);
+        let Prelude { some, err, .. } = root.prelude();
+        let ty = scalar_ty(self.repr);
+        let cap = self.cap.map(int).map(|cap| {
+            quote! {
+                if __p > #cap {
+                    return #err(__r.malformed(#field));
+                }
+            }
+        });
+        let size = quote! {
+            __r.need(
+                #root::__private::value::size(#some(#root::WireInt::to_i64(&__raw))),
+                #field,
+            )?
+        };
+        let checked = match cap {
+            Some(cap) => quote! {
+                let __p = #size;
+                #cap
+                __p
+            },
+            None => size,
+        };
         quote! {
-            let __n = {
-                let __p = <__O as #root::__private::ByteOrder>::read::<#ty>(
-                    #bytes.try_into().expect("sized"),
-                );
-                __at += #width;
-                #root::__private::value::size(#some(#root::WireInt::to_i64(&__p)))
-                    .ok_or(#root::ParseError::Malformed { field: #field, at: __at })?
-            };
-            #cap
+            {
+                let __raw = <__O as #root::__private::ByteOrder>::read::<#ty>(__r.array()?);
+                #checked
+            }
         }
     }
 
@@ -82,8 +96,7 @@ impl Prefix {
         quote! {
             {
                 let __len: ::core::primitive::usize = #n;
-                #checked
-                out.push(&__prefix)?;
+                out.push(&#checked)?;
             }
         }
     }
@@ -95,39 +108,35 @@ impl Prefix {
         let mark = mark(field);
         let checked = self.checked(field, root);
         (
-            quote! {
-                let #mark = out.len();
-                out.pad(#width)?;
-            },
+            quote! { let #mark = out.hole::<#width>()?; },
             quote! {
                 {
-                    let __len = out.len() - #mark - #width;
-                    #checked
-                    out.written_mut()[#mark..#mark + #width].copy_from_slice(&__prefix);
+                    let __len = out.since(#mark.end()).len();
+                    out.fill(#mark, #checked)?;
                 }
             },
         )
     }
 
-    /// `let __prefix = ..;`: `__len` as the prefix's bytes, refused past the cap or the integer.
+    /// `__len` as the prefix's bytes, refused past the cap or the integer.
     fn checked(self, field: &str, root: &Root) -> TokenStream {
         let ty = scalar_ty(self.repr);
         let cap = self.cap.map(|cap| {
-            let cap = Literal::usize_unsuffixed(cap);
+            let cap = int(cap);
             quote! { #root::EncodeError::cap(#field, __len, #cap)?; }
         });
         quote! {
-            #cap
-            let __v = ::core::primitive::i64::try_from(__len).unwrap_or(::core::primitive::i64::MAX);
-            #root::EncodeError::fit::<#ty>(#field, __v, 0)?;
-            let __prefix = <__O as #root::__private::ByteOrder>::write(
-                <#ty as #root::WireInt>::from_i64(__v),
-            );
+            {
+                #cap
+                let __wide = #root::__private::value::Wide::wide(__len);
+                #root::EncodeError::fit::<#ty>(#field, __wide, 0)?;
+                <__O as #root::__private::ByteOrder>::write(<#ty as #root::WireInt>::from_i64(__wide))
+            }
         }
     }
 }
 
-/// The local holding the position of `field`'s reserved prefix.
+/// The local holding the place of `field`'s reserved prefix.
 fn mark(field: &str) -> Ident {
     format_ident!("__prefix_{}", field)
 }
@@ -146,30 +155,10 @@ pub(super) mod flag {
         row::Presence::Flag { field: row_name(field), mask: 1 }
     }
 
-    /// `let __flag = ..;`: read the flag at the cursor and move past it, refusing any byte but
-    /// 0 or 1 with `Malformed` naming `field`.
-    pub(in super::super) fn read(field: &str, root: &Root) -> TokenStream {
-        let Prelude { some, none, err, .. } = root.prelude();
-        quote! {
-            let __flag = {
-                let __flag = match __body.get(__at) {
-                    #some(0) => false,
-                    #some(1) => true,
-                    #some(_) => {
-                        return #err(#root::ParseError::Malformed { field: #field, at: __at });
-                    }
-                    #none => {
-                        return #err(#root::ParseError::Short {
-                            need_bytes: __at + 1,
-                            got_bytes: __body.len(),
-                            at: __at,
-                        });
-                    }
-                };
-                __at += 1;
-                __flag
-            };
-        }
+    /// The flag at the cursor, moving past it, refusing any byte but 0 or 1 with `Malformed`
+    /// naming `field`.
+    pub(in super::super) fn read(field: &str) -> TokenStream {
+        quote!(__r.flag(#field)?)
     }
 
     /// Write the flag from `present`, a `bool` expression.

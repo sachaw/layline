@@ -1,32 +1,32 @@
 //! Collections: one element type, repeated by a count, a window, a terminator or to the end.
 
 use proc_macro2::{Literal, TokenStream};
-use quote::quote;
+use quote::{format_ident, quote};
 
 use super::body::{Bind, Item, Own, Walk};
-use super::cursor::{consumed_nothing, take, windowed};
+use super::cursor::{moving, windowed};
 use super::eval::blamed;
 use super::prefix::Prefix;
 use super::table::{Row, deferred_type, span_of_count};
 use super::value::{WithCtx, discovered_read, value_write};
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{Derived, SlotOf, doc_attr, kind_ty, path, scalar_ty};
-use crate::{Collection, Count, Error, Kind, Len, Root, Scalar, Segment};
+use crate::{Collection, Count, Error, Kind, Len, Root, Segment};
 
 /// How one element is read and written, and how far it moves the cursor.
 pub(super) enum Step {
     /// A fixed number of bytes.
     Fixed {
         len: usize,
-        /// An expression over `__s: &[u8]` of exactly `len` bytes, giving one element.
+        /// An expression reading one element at the cursor.
         read: TokenStream,
         /// Statements appending `__e: &Elem` to `out`.
         write: TokenStream,
     },
     /// As many bytes as the element reports consuming.
     Discovered {
-        /// Statements binding `let (__e, __used)` from `__body[__at..]`.
+        /// An expression reading one element at the cursor.
         read: TokenStream,
         /// Statements appending `__e: &Elem` to `out`.
         write: TokenStream,
@@ -39,36 +39,27 @@ impl Step {
     /// `let __e = ..;`: read one element at the cursor.
     ///
     /// A zero-byte element is an error unless a count bounds the run (`bounded`).
-    pub(super) fn read_one(&self, bounded: bool, root: &Root) -> TokenStream {
+    pub(super) fn read_one(&self, bounded: bool) -> TokenStream {
         match self {
-            Step::Fixed { len, read, .. } => {
-                let len = Literal::usize_unsuffixed(*len);
-                let bytes = take(&quote!(#len), root);
-                quote! {
-                    let __s = #bytes;
-                    let __e = #read;
-                    __at += #len;
-                }
-            }
-            Step::Discovered { read, what, .. } => {
-                let empty = (!bounded).then(|| consumed_nothing(what, root));
-                quote! {
-                    #read
-                    #empty
-                    __at += __used;
-                }
-            }
+            Step::Fixed { read, .. } => quote! { let __e = #read; },
+            Step::Discovered { read, .. } if bounded => quote! { let __e = #read; },
+            Step::Discovered { read, what, .. } => moving(&quote! { let __e = #read; }, what),
         }
     }
 
     /// The most elements the remaining bytes can hold. Caps the capacity reserved for a count.
     fn room(&self) -> TokenStream {
+        let len = match self {
+            Step::Fixed { len, .. } => int(*len),
+            Step::Discovered { .. } => int(1),
+        };
+        quote!(__r.room(#len))
+    }
+
+    /// One element read at the cursor, as an expression.
+    pub(super) fn read(&self) -> &TokenStream {
         match self {
-            Step::Fixed { len: 1, .. } | Step::Discovered { .. } => quote!(__body.len() - __at),
-            Step::Fixed { len, .. } => {
-                let len = Literal::usize_unsuffixed(*len);
-                quote!((__body.len() - __at) / #len)
-            }
+            Step::Fixed { read, .. } | Step::Discovered { read, .. } => read,
         }
     }
 
@@ -87,7 +78,7 @@ pub(super) fn element_width(elem: &Kind, root: &Root) -> TokenStream {
             quote!(<#p as #root::Layout>::WIRE_BYTES)
         }
         other => {
-            let n = Literal::usize_unsuffixed((other.width() / 8) as usize);
+            let n = int((other.width() / 8) as usize);
             quote!(#n)
         }
     }
@@ -96,11 +87,10 @@ pub(super) fn element_width(elem: &Kind, root: &Root) -> TokenStream {
 /// The step for one `element` of collection `coll`.
 pub(super) fn element_step(
     element: &Kind,
-    coll: &str,
+    (coll, owner): (&str, &str),
     ctx: Option<&WithCtx>,
     root: &Root,
 ) -> Result<Step, Error> {
-    let Prelude { u8, .. } = root.prelude();
     match element {
         Kind::Nested { ty, bytes } => {
             if *bytes == 0 {
@@ -109,12 +99,10 @@ pub(super) fn element_step(
                 )));
             }
             let p = path(ty);
+            let len = int(*bytes);
             Ok(Step::Fixed {
                 len: *bytes,
-                read: quote! {
-                    <#p as #root::Layout>::decode_slice(__s)
-                        .map_err(|__err| __err.rebased(__at))?
-                },
+                read: quote!(__r.read(#len, <#p as #root::Layout>::decode_slice)?),
                 write: quote! { <#p as #root::Layout>::encode_into(__e, out)?; },
             })
         }
@@ -127,18 +115,11 @@ pub(super) fn element_step(
             }
             let ty = scalar_ty(*s);
             let order = quote!(<__O as #root::__private::ByteOrder>);
-            let byte = matches!(s, Scalar::U(8));
-            let read = match (width, byte) {
-                (1, true) => quote! { __s[0] },
-                (1, false) => quote! { __s[0] as #ty },
-                _ => quote! { #order::read::<#ty>(__s.try_into().expect("sized")) },
-            };
-            let write = match (width, byte) {
-                (1, true) => quote! { out.push(&[*__e])?; },
-                (1, false) => quote! { out.push(&[*__e as #u8])?; },
-                _ => quote! { out.push(&#order::write(*__e))?; },
-            };
-            Ok(Step::Fixed { len: width, read, write })
+            Ok(Step::Fixed {
+                len: width,
+                read: quote!(#order::read::<#ty>(__r.array()?)),
+                write: quote! { out.push(&#order::write(*__e))?; },
+            })
         }
         Kind::Var { .. } | Kind::Msg { .. } | Kind::Text { .. } => {
             let what = match element {
@@ -146,8 +127,8 @@ pub(super) fn element_step(
                 _ => coll,
             };
             Ok(Step::Discovered {
-                read: discovered_read(element, what, ctx, root)?,
-                write: value_write(coll, element, quote!(__e), quote!(__e), ctx, root)?,
+                read: discovered_read(element, (what, owner), ctx, root)?,
+                write: value_write((coll, owner), element, quote!(__e), quote!(__e), ctx, root)?,
                 what: String::from(what),
             })
         }
@@ -159,7 +140,7 @@ impl Walk<'_> {
     pub(super) fn repeat(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
     ) -> Result<(), Error> {
         let Prelude { err, some, none, vec, boxed, .. } = self.root.prelude();
@@ -176,7 +157,7 @@ impl Walk<'_> {
         let outer = own;
         let (own, outer_parse, outer_bytes) = match when {
             Some(_) => (
-                Own::Arm,
+                own.bound(),
                 core::mem::take(&mut self.parse_steps),
                 core::mem::take(&mut self.byte_steps),
             ),
@@ -204,7 +185,7 @@ impl Walk<'_> {
         self.binds.push(Bind { name: coll_ident.clone(), ty: coll_ty, value: coll_val });
 
         let ctx = self.with_ctx(element, coll, own)?;
-        let step = element_step(element, coll, ctx.as_ref(), root)?;
+        let step = element_step(element, (coll, owner), ctx.as_ref(), root)?;
 
         let each = match &step {
             Step::Fixed { len, .. } => Some(*len as u64 * 8),
@@ -235,8 +216,9 @@ impl Walk<'_> {
             let here = self.here_from(*from);
             stamp = self.stamp_or_agree(own, coll, (SlotOf::Position, false), at, here, None)?;
         }
+        let empty = quote! { let mut __v: #vec<#elem_ty> = #vec::new(); };
         let read_n = |n: TokenStream| {
-            let one = step.read_one(true, root);
+            let one = step.read_one(true);
             let room = step.room();
             quote! {
                 #n
@@ -245,18 +227,15 @@ impl Walk<'_> {
                     #one
                     __v.push(__e);
                 }
-                let #coll_ident = __v;
+                __v
             }
         };
 
-        match count {
-            Count::Field { by, cap } => {
-                let n = self.env.size_n(owner, "#[count]", by, *cap)?;
-                self.parse_steps.extend(read_n(n));
-            }
+        let elements = match count {
+            Count::Field { by, cap } => read_n(self.env.size_n(owner, "#[count]", by, *cap)?),
             Count::Prefix { .. } => {
                 let n = prefix.expect("a prefix count").read(coll, root);
-                self.parse_steps.extend(read_n(n));
+                read_n(quote! { let __n = #n; })
             }
             Count::Strided { by, cap, stride } => {
                 let Step::Fixed { read, .. } = &step else {
@@ -269,159 +248,120 @@ impl Walk<'_> {
                 let n = self.env.size_n(owner, "#[count]", by, *cap)?;
                 let sfield = blamed(stride, coll);
                 let stride = self.env.size(owner, "#[stride]", stride)?;
-                self.parse_steps.extend(quote! {
+                quote! {
                     #n
                     let __stride = #stride;
                     if __stride < #elem_len {
-                        return #err(#root::ParseError::Malformed { field: #sfield, at: __at });
+                        return #err(__r.malformed(#sfield));
                     }
-                    let mut __v: #vec<#elem_ty> =
-                        #vec::with_capacity(__n.min((__body.len() - __at) / __stride));
+                    let mut __v: #vec<#elem_ty> = #vec::with_capacity(__n.min(__r.room(__stride)));
                     for _ in 0..__n {
-                        let __step_end = __at
-                            .checked_add(__stride)
-                            .ok_or(#root::ParseError::Malformed { field: #sfield, at: __at })?;
-                        let __s = __body.get(__at..__step_end).ok_or(
-                            #root::ParseError::Short {
-                                need_bytes: __step_end,
-                                got_bytes: __body.len(),
-                                at: __at,
-                            },
-                        )?;
-                        let __s = &__s[..#elem_len];
+                        let __window = __r.open(__stride, #sfield)?;
                         let __e = #read;
+                        __r.skip(__r.remaining())?;
+                        __r.close(__window)?;
                         __v.push(__e);
-                        __at = __step_end;
                     }
-                    let #coll_ident = __v;
-                });
+                    __v
+                }
             }
             Count::Window(Len::Until { terminator }) => {
                 let t = Literal::u8_unsuffixed(*terminator);
-                let one = step.read_one(false, root);
+                let one = step.read_one(false);
                 // Test for the terminator before each element. It is not an element.
-                self.parse_steps.extend(quote! {
-                    let mut __v: #vec<#elem_ty> = #vec::new();
-                    loop {
-                        match __body.get(__at) {
-                            #some(&#t) => {
-                                __at += 1;
-                                break;
-                            }
-                            #some(_) => {}
-                            #none => {
-                                return #err(#root::ParseError::Short {
-                                    need_bytes: __at + 1,
-                                    got_bytes: __body.len(),
-                                    at: __at,
-                                });
-                            }
-                        }
+                quote! {
+                    #empty
+                    while !__r.eat(#t)? {
                         #one
                         __v.push(__e);
                     }
-                    let #coll_ident = __v;
-                });
+                    __v
+                }
             }
             Count::Window(len) => {
                 let bound = match prefix {
-                    Some(p) => p.read(coll, root),
+                    Some(p) => {
+                        let n = p.read(coll, root);
+                        quote! { let __n = #n; }
+                    }
                     None => self.window_len(len, "collection", coll)?,
                 };
-                let one = step.read_one(false, root);
-                let elements = quote! {
-                    let mut __v: #vec<#elem_ty> = #vec::new();
-                    while __at < __body.len() {
-                        #one
-                        __v.push(__e);
-                    }
-                    let __e = __v;
-                };
+                let one = step.read_one(false);
                 let stated = matches!(len, Len::Field { .. } | Len::Prefix { .. });
-                let window = windowed(coll, stated, elements, root);
-                self.parse_steps.extend(quote! {
+                let window = windowed(
+                    coll,
+                    stated,
+                    quote! {
+                        #empty
+                        while !__r.is_empty() {
+                            #one
+                            __v.push(__e);
+                        }
+                    },
+                );
+                quote! {
                     #bound
                     #window
-                    let #coll_ident = __e;
-                });
+                    __v
+                }
             }
             Count::Terminated { mask } => {
                 let mask_lit = Literal::u8_unsuffixed(*mask);
-                let one = step.read_one(false, root);
+                let one = step.read_one(false);
                 // Test the mask before the read moves the cursor past it.
-                self.parse_steps.extend(quote! {
-                    let mut __v: #vec<#elem_ty> = #vec::new();
+                quote! {
+                    #empty
                     loop {
-                        let __flag = match __body.get(__at) {
-                            #some(b) => (b & #mask_lit) == #mask_lit,
-                            #none => {
-                                return #err(#root::ParseError::Short {
-                                    need_bytes: __at + 1,
-                                    got_bytes: __body.len(),
-                                    at: __at,
-                                });
-                            }
-                        };
+                        let __last = __r.peek()? & #mask_lit == #mask_lit;
                         #one
                         __v.push(__e);
-                        if __flag {
+                        if __last {
                             break;
                         }
                     }
-                    let #coll_ident = __v;
-                });
+                    __v
+                }
             }
             Count::Fill { cap } => match &step {
                 Step::Fixed { len, .. } => {
-                    let elem_len = Literal::usize_unsuffixed(*len);
                     let n = if *len == 1 {
-                        quote! { let __n = __body.len() - __at; }
+                        quote! { let __n = __r.remaining(); }
                     } else {
-                        quote! {
-                            let __rem = __body.len() - __at;
-                            if !__rem.is_multiple_of(#elem_len) {
-                                return #err(#root::ParseError::Malformed { field: #coll, at: __at });
-                            }
-                            let __n = __rem / #elem_len;
-                        }
+                        let elem_len = int(*len);
+                        quote! { let __n = __r.whole(#elem_len, #coll)?; }
                     };
-                    let bound = cap.map(|c| {
-                        let c = Literal::usize_unsuffixed(c);
-                        quote! {
-                            if __n > #c {
-                                return #err(#root::ParseError::Malformed { field: #coll, at: __at });
-                            }
-                        }
-                    });
-                    self.parse_steps.extend(read_n(quote! { #n #bound }));
+                    let bound = super::cursor::cap_guard(*cap, coll, root);
+                    read_n(quote! { #n #bound })
                 }
                 Step::Discovered { .. } => {
-                    let one = step.read_one(false, root);
+                    let one = step.read_one(false);
                     let bound = cap.map(|c| {
-                        let c = Literal::usize_unsuffixed(c);
+                        let c = int(c);
                         quote! {
                             if __v.len() == #c {
-                                return #err(#root::ParseError::Malformed { field: #coll, at: __at });
+                                return #err(__r.malformed(#coll));
                             }
                         }
                     });
-                    self.parse_steps.extend(quote! {
-                        let mut __v: #vec<#elem_ty> = #vec::new();
-                        while __at < __body.len() {
+                    quote! {
+                        #empty
+                        while !__r.is_empty() {
                             #bound
                             #one
                             __v.push(__e);
                         }
-                        let #coll_ident = __v;
-                    });
+                        __v
+                    }
                 }
             },
-        }
-        let held = own.by_ref(coll);
-        let len = {
-            let plain = own.get(coll);
-            quote!(#plain.len())
         };
+        self.parse_steps.extend(quote! { let #coll_ident = { #elements }; });
+
+        let held = own.by_ref(coll);
+        let plain = own.get(coll);
+        let len = quote!(#plain.len());
+        let start = format_ident!("__start_{}", coll);
+        let last = format_ident!("__last_{}", coll);
         let mut each = TokenStream::new();
         if matches!(count, Count::Window(_) | Count::Terminated { .. } | Count::Fill { .. })
             && matches!(step, Step::Discovered { .. })
@@ -432,7 +372,6 @@ impl Walk<'_> {
                 }
             });
         }
-        let i64 = quote!(::core::primitive::i64);
         let (before, after) = match count {
             Count::Prefix { .. } => {
                 let p = prefix.expect("a prefix count");
@@ -442,13 +381,13 @@ impl Walk<'_> {
                 prefix.expect("a prefix length").reserve(coll, root)
             }
             Count::Window(Len::Field { by, cap, .. }) => (
-                quote! { let __span_start = out.len(); },
+                quote! { let #start = out.len(); },
                 self.stamp_or_agree(
                     own,
                     coll,
                     (SlotOf::Length, false),
                     by,
-                    quote!(out.len() - __span_start),
+                    quote!(out.since(#start).len()),
                     *cap,
                 )?,
             ),
@@ -468,18 +407,22 @@ impl Walk<'_> {
                 (checks, quote!())
             }
             Count::Window(Len::Bytes(n)) => {
-                let lit = Literal::i64_unsuffixed(*n as i64);
+                let lit = int(*n);
                 (
-                    quote! { let __span_start = out.len(); },
+                    quote! { let #start = out.len(); },
                     quote! {
-                        #root::EncodeError::agree(#coll, (out.len() - __span_start) as #i64, #lit)?;
+                        #root::EncodeError::agree(
+                            #coll,
+                            #root::__private::value::Wide::wide(out.since(#start).len()),
+                            #lit,
+                        )?;
                     },
                 )
             }
             Count::Window(Len::Until { terminator }) => {
                 let t = Literal::u8_unsuffixed(*terminator);
                 each.extend(quote! {
-                    if out.written()[__elem] == #t {
+                    if out.since(__elem).first() == #some(&#t) {
                         return #err(#root::EncodeError::Delimiter { field: #coll, byte: #t });
                     }
                 });
@@ -489,29 +432,30 @@ impl Walk<'_> {
             Count::Terminated { mask } => {
                 let m = Literal::u8_unsuffixed(*mask);
                 each.extend(quote! {
-                    if let #some(__prev) = __last
-                        && out.written()[__prev] & #m == #m
+                    if let #some(__prev) = #last
+                        && out.since(__prev).first().is_some_and(|__b| __b & #m == #m)
                     {
                         return #err(#root::EncodeError::Delimiter { field: #coll, byte: #m });
                     }
-                    __last = #some(__elem);
+                    #last = #some(__elem);
                 });
                 (
                     quote! {
-                        if (#held).is_empty() {
+                        if #plain.is_empty() {
                             return #err(#root::EncodeError::Empty { field: #coll });
                         }
-                        let mut __last = #none;
+                        let mut #last = #none;
                     },
                     quote! {
-                        if let #some(__prev) = __last {
-                            out.written_mut()[__prev] |= #m;
+                        if let #some(__prev) = #last {
+                            let [__b] = out.slot(#root::Mark::<1>::at(__prev))?;
+                            *__b |= #m;
                         }
                     },
                 )
             }
             Count::Fill { cap: Some(cap) } => {
-                let lit = Literal::usize_unsuffixed(*cap);
+                let lit = int(*cap);
                 (quote! { #root::EncodeError::cap(#coll, #len, #lit)?; }, quote!())
             }
             _ => (quote!(), quote!()),
@@ -519,10 +463,13 @@ impl Walk<'_> {
         let write_one = step.write_one();
         // A window is a stream of its own, which starts where the elements do.
         let (window, write_one) = match count {
-            Count::Window(_) if super::mentions(&write_one, "__stream") => (
-                quote! { let __window = out.len(); },
-                super::placed::in_window(write_one, quote!(__window)),
-            ),
+            Count::Window(_) if super::mentions(&write_one, "__stream") => {
+                let window = format_ident!("__window_{}", coll);
+                (
+                    quote! { let #window = out.len(); },
+                    super::placed::in_window(write_one, quote!(#window)),
+                )
+            }
             _ => (quote!(), write_one),
         };
         self.byte_steps.extend(quote! {
@@ -559,8 +506,8 @@ impl Walk<'_> {
 
 impl Walk<'_> {
     /// A `&'a [u8]` or `&'a [u8; N]` run: a view of the input, written back in one piece.
-    fn borrowed(&mut self, item: &mut Item<'_>, own: Own, seg: &Segment) -> Result<(), Error> {
-        let Prelude { err, ok, u8, .. } = self.root.prelude();
+    fn borrowed(&mut self, item: &mut Item<'_>, own: Own<'_>, seg: &Segment) -> Result<(), Error> {
+        let Prelude { u8, .. } = self.root.prelude();
         let (root, owner) = (self.root, self.owner);
         let Segment::Repeat { name: coll, count, at, from, collection, doc, .. } = seg else {
             unreachable!("just matched")
@@ -572,12 +519,13 @@ impl Walk<'_> {
         };
         let lifetime = syn::Lifetime::new(&format!("'{lifetime}"), proc_macro2::Span::call_site());
         let coll_ident = ident(coll);
-        let coll_ty = match (collection, count) {
-            (Collection::BorrowedArray, Count::Window(Len::Bytes(n))) => {
-                let n = Literal::usize_unsuffixed(*n);
-                quote!(&#lifetime [#u8; #n])
-            }
-            _ => quote!(&#lifetime [#u8]),
+        let array = match (collection, count) {
+            (Collection::BorrowedArray, Count::Window(Len::Bytes(n))) => Some(int(*n)),
+            _ => None,
+        };
+        let coll_ty = match &array {
+            Some(n) => quote!(&#lifetime [#u8; #n]),
+            None => quote!(&#lifetime [#u8]),
         };
         let d = doc_attr(doc);
         self.public_fields.extend(quote! { #d pub #coll_ident: #coll_ty, });
@@ -602,22 +550,16 @@ impl Walk<'_> {
         let n = match count {
             Count::Field { by, cap } => self.env.size_n(owner, "#[count]", by, *cap)?,
             Count::Prefix { .. } | Count::Window(Len::Prefix { .. }) => {
-                prefix.expect("a prefix").read(coll, root)
+                let n = prefix.expect("a prefix").read(coll, root);
+                quote! { let __n = #n; }
             }
             Count::Window(len @ (Len::Field { .. } | Len::Bytes(_))) => {
                 self.window_len(len, "collection", coll)?
             }
             Count::Fill { cap } => {
-                let bound = cap.map(|c| {
-                    let c = Literal::usize_unsuffixed(c);
-                    quote! {
-                        if __n > #c {
-                            return #err(#root::ParseError::Malformed { field: #coll, at: __at });
-                        }
-                    }
-                });
+                let bound = super::cursor::cap_guard(*cap, coll, root);
                 quote! {
-                    let __n = __body.len() - __at;
+                    let __n = __r.remaining();
                     #bound
                 }
             }
@@ -628,26 +570,14 @@ impl Walk<'_> {
                 )));
             }
         };
-        let short = quote! {
-            #root::ParseError::Short { need_bytes: __end, got_bytes: __body.len(), at: __at }
-        };
-        let view = match coll_ty_array(collection, count) {
-            Some(len) => quote! {
-                match <&[#u8; #len]>::try_from(__run) {
-                    #ok(__array) => __array,
-                    ::core::result::Result::Err(_) => return #err(#short),
-                }
+        self.parse_steps.extend(match array {
+            Some(_) => quote! { let #coll_ident = __r.array_ref()?; },
+            None => quote! {
+                let #coll_ident = {
+                    #n
+                    __r.take(__n)?
+                };
             },
-            None => quote!(__run),
-        };
-        self.parse_steps.extend(quote! {
-            #n
-            let __end = __at
-                .checked_add(__n)
-                .ok_or(#root::ParseError::Malformed { field: #coll, at: __at })?;
-            let __run = __body.get(__at..__end).ok_or(#short)?;
-            let #coll_ident = #view;
-            __at = __end;
         });
 
         let mut stamp = TokenStream::new();
@@ -656,18 +586,19 @@ impl Walk<'_> {
             stamp = self.stamp_or_agree(own, coll, (SlotOf::Position, false), at, here, None)?;
         }
         let held = own.get(coll);
+        let start = format_ident!("__start_{}", coll);
         let (before, after) = match count {
             Count::Prefix { .. } | Count::Window(Len::Prefix { .. }) => {
                 (prefix.expect("a prefix").write(coll, quote!(#held.len()), root), quote!())
             }
             Count::Window(Len::Field { by, cap, .. }) => (
-                quote! { let __span_start = out.len(); },
+                quote! { let #start = out.len(); },
                 self.stamp_or_agree(
                     own,
                     coll,
                     (SlotOf::Length, false),
                     by,
-                    quote!(out.len() - __span_start),
+                    quote!(out.since(#start).len()),
                     *cap,
                 )?,
             ),
@@ -677,12 +608,20 @@ impl Walk<'_> {
                 (self.agree(own, coll, quote!(#held.len()), by)?, quote!())
             }
             Count::Window(Len::Bytes(n)) if *collection == Collection::Borrowed => {
-                let lit = Literal::i64_unsuffixed(*n as i64);
-                let i64 = quote!(::core::primitive::i64);
-                (quote!(), quote! { #root::EncodeError::agree(#coll, #held.len() as #i64, #lit)?; })
+                let lit = int(*n);
+                (
+                    quote!(),
+                    quote! {
+                        #root::EncodeError::agree(
+                            #coll,
+                            #root::__private::value::Wide::wide(#held.len()),
+                            #lit,
+                        )?;
+                    },
+                )
             }
             Count::Fill { cap: Some(cap) } => {
-                let lit = Literal::usize_unsuffixed(*cap);
+                let lit = int(*cap);
                 (quote! { #root::EncodeError::cap(#coll, #held.len(), #lit)?; }, quote!())
             }
             _ => (quote!(), quote!()),
@@ -694,15 +633,5 @@ impl Walk<'_> {
             #after
         });
         Ok(())
-    }
-}
-
-/// The `N` of a `&'a [u8; N]` run.
-fn coll_ty_array(collection: &Collection, count: &Count) -> Option<Literal> {
-    match (collection, count) {
-        (Collection::BorrowedArray, Count::Window(Len::Bytes(n))) => {
-            Some(Literal::usize_unsuffixed(*n))
-        }
-        _ => None,
     }
 }

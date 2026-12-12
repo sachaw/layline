@@ -3,6 +3,7 @@ name = "layline"
 description = "Binary wire formats as Rust types."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation.workspace = true
@@ -30,3 +31,5 @@ layline-derive = { workspace = true, optional = true }
 [dev-dependencies]
 layline-core = { path = "../layline-core", features = ["alloc", "frame", "num"] }
 layline-codegen = { path = "../layline-codegen" }
+layline-lint-corpus = { path = "../layline-lint-corpus" }
+layline-test-support = { path = "../layline-test-support" }

@@ -3,10 +3,9 @@
 #![cfg(feature = "derive")]
 
 use layline::table::{By, ParamDef, SegmentDef, Span, Start};
-use layline::{Buffer, EncodeError, Message, ParseError};
+use layline::{Buffer, EncodeError, Message, ParseError, Reader};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// A hand-written [`Message`] with its own `Ctx`.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,18 +32,12 @@ impl Message for HandBlock {
 
     const PARAMS: &'static [ParamDef<'static>] = &[ParamDef::new("stride", "u8")];
 
-    fn decode_with_nested(
-        bytes: &[u8],
+    fn decode_from(
+        reader: &mut Reader<'_>,
         _depth: u32,
         ctx: Self::Ctx,
-    ) -> Result<(Self, usize), ParseError> {
-        let n = usize::from(ctx.stride);
-        let data = bytes.get(..n).ok_or(ParseError::Short {
-            need_bytes: n,
-            got_bytes: bytes.len(),
-            at: 0,
-        })?;
-        Ok((HandBlock(data.to_vec()), n))
+    ) -> Result<Self, ParseError> {
+        Ok(HandBlock(reader.take(usize::from(ctx.stride))?.to_vec()))
     }
 
     fn encode_into_with<B: Buffer>(&self, out: &mut B, _ctx: Self::Ctx) -> Result<(), EncodeError> {
@@ -285,7 +278,7 @@ fn random_wires_through_a_holder_that_states_a_value() {
     let mut r = rng::Rng(0x00c0_ffee_0000_0001);
     let mut decoded = 0usize;
     for i in 0..4096 {
-        let len = (r.next() as usize) % 65;
+        let len = (r.word() as usize) % 65;
         let mut wire = vec![0u8; len];
         r.fill(&mut wire);
         let Ok((value, used)) = Epoch::decode(&wire) else { continue };

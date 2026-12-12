@@ -5,17 +5,8 @@ use quote::{format_ident, quote};
 
 use layline_codegen::Root;
 
-use super::access::{Place, Writing};
-use super::{Body, Plan, body_ty};
-
-/// The nested layout a body holds, alone or in an array.
-fn nested_leaf(body: &Body) -> Option<&syn::Type> {
-    match body {
-        Body::Nested { ty, .. } => Some(ty),
-        Body::Repeat { body, .. } => nested_leaf(body),
-        Body::Packed(_) => None,
-    }
-}
+use super::access::{Place, Writing, size};
+use super::{Body, Plan, body_ty, nested_ty};
 
 impl Plan<'_> {
     pub(super) fn view_type(&self) -> TokenStream {
@@ -23,47 +14,51 @@ impl Plan<'_> {
         let view = format_ident!("{}View", self.ident);
         let place = Place { buf: quote!(self.0), buf_ref: quote!(&self.0), hoisted: false };
 
+        let this = self.receiver();
         let accessors = self.items.iter().enumerate().map(|(i, item)| {
             let name = &item.ident;
             let setter = format_ident!("set_{}", name);
             let ty = body_ty(&item.body);
             let read = self.read(&item.body, item.phys_bit, i, &place);
-            let writing = Writing { place: &place, idx: i, name, fits_guard: false };
+            let nests = nested_ty(&item.body).is_some();
+            let borrowed = matches!(item.body, Body::Nested { .. });
+            let writing =
+                Writing { place: &place, idx: i, name, fits_guard: false, borrowed, finish: None };
             let write = self.write(&item.body, item.phys_bit, &writing, &quote!(value));
             let get_doc = format!("Read `{name}`.");
-            let set_doc = format!("Write `{name}` in place.");
-            // A nested layout writes through its own encode, so the setter refuses what it does.
-            let (ret, write) = match nested_leaf(&item.body) {
-                None => (quote!(), write),
-                Some(child) => {
-                    let root = self.root;
-                    let fallible = quote!(<#child as #root::Layout>::ENCODE_FALLIBLE);
-                    let (_, ret) =
-                        layline_codegen::__derive::signatures(&fallible, &quote!(()), root);
-                    (
-                        quote!(-> #ret),
-                        quote! {
-                            let mut __set = || -> ::core::result::Result<(), #root::EncodeError> {
-                                #write
-                                ::core::result::Result::Ok(())
-                            };
-                            <#root::__private::Fallibility<{ #fallible }> as #root::__private::Encodes<()>>::finish(
-                                __set(),
-                            )
-                        },
-                    )
-                }
+            let set_doc = if nests {
+                format!(
+                    "Write `{name}` in place.\n\n# Errors\n\n\
+                     `EncodeError` if the nested layout refuses the value."
+                )
+            } else {
+                format!("Write `{name}` in place.")
+            };
+            // A nested layout is borrowed and writes through its own encode, so the setter
+            // refuses what that does.
+            let (taken, ret, write) = if nests {
+                let root = self.root;
+                (
+                    quote!(&#ty),
+                    quote!(-> ::core::result::Result<(), #root::EncodeError>),
+                    quote! {
+                        #write
+                        ::core::result::Result::Ok(())
+                    },
+                )
+            } else {
+                (ty.clone(), quote!(), write)
             };
             quote! {
                 #[doc = #get_doc]
                 #[inline]
                 #[must_use]
-                pub fn #name(&self) -> #ty {
+                pub fn #name(#this) -> #ty {
                     #read
                 }
                 #[doc = #set_doc]
                 #[inline]
-                pub fn #setter(&mut self, value: #ty) #ret {
+                pub fn #setter(&mut self, value: #taken) #ret {
                     #write
                 }
             }
@@ -71,24 +66,49 @@ impl Plan<'_> {
 
         let names: Vec<&syn::Ident> = self.items.iter().map(|item| &item.ident).collect();
         let checks = self.view_checks(&place);
-        let refuses = self.encode_fallible().is_some();
+        let root = self.root;
+        let wire_bytes = size(self.wire_bytes);
+        let encoded = quote!(<#owned as #root::Layout>::encode(owned));
+        let tried = self.tried(&quote!([::core::primitive::u8; #wire_bytes]), &encoded);
+        let held = if self.by_value() { quote!(*self) } else { quote!(self) };
+        let verify = if self.verifies() {
+            quote! { Self::verify(#held) }
+        } else {
+            quote! { ::core::result::Result::Ok(()) }
+        };
         view_shell(
             &self.vis,
-            (owned, refuses),
+            (owned, tried),
             &view,
             self.wire_bytes,
             &names,
-            quote! { #(#accessors)* #checks },
-            self.root,
+            (quote! { #(#accessors)* #checks }, quote! { Self::decode(#held) }, verify),
+            root,
         )
     }
 
-    /// `decode`, `verify`, `checked`, `checked_mut` and, for a record with a magic or a checksum,
-    /// `seal`.
+    /// Whether a method that reads the view takes it by value: a view is `Copy`, and one no
+    /// larger than a pointer on any target is cheaper copied than borrowed.
+    fn by_value(&self) -> bool {
+        self.wire_bytes <= 8
+    }
+
+    fn receiver(&self) -> TokenStream {
+        if self.by_value() { quote!(self) } else { quote!(&self) }
+    }
+
+    /// Whether the layout has a check on its bytes for a view to run: a magic, a checksum or a
+    /// prefix.
+    fn verifies(&self) -> bool {
+        self.asserts.stamped() || self.prefix_value.is_some()
+    }
+
+    /// `decode`, and for a record with a check `verify`, `checked`, `checked_mut` and `seal`.
     fn view_checks(&self, place: &Place) -> TokenStream {
         let root = self.root;
+        let this = self.receiver();
         let owned = &self.ident;
-        let wire_bytes = self.wire_bytes;
+        let wire_bytes = size(self.wire_bytes);
         let wire = quote!(wire);
         let read_wire = Place { buf: wire.clone(), buf_ref: wire.clone(), hoisted: false };
         let field_of = |name: &syn::Ident| {
@@ -103,8 +123,7 @@ impl Plan<'_> {
         let magic = self.magic_checks(&quote!(#owned));
         let prefix = self.prefix_check(false);
         let sums = self.check_verify(&field_of);
-        let checked_decode = self.asserts.any() || self.internal.0 || self.prefix_value.is_some();
-        let decoded = if checked_decode {
+        let decoded = if self.checks_own() {
             let fields = self.items.iter().enumerate().map(|(i, item)| {
                 let name = &item.ident;
                 let value = self.read(&item.body, item.phys_bit, i, place);
@@ -112,18 +131,21 @@ impl Plan<'_> {
             });
             quote! { #owned { #(#fields)* } }
         } else {
-            quote! { #owned::decode(&self.0) }
+            quote! { <#owned as #root::Layout>::decode(&self.0) }
         };
-        let seal = (self.asserts.stamped() || self.prefix_value.is_some()).then(|| {
+        let decode = quote! {
+            /// Decode every field into the owned type, without the record's checks.
+            #[must_use]
+            pub fn decode(#this) -> #owned {
+                #decoded
+            }
+        };
+        if !self.verifies() {
+            return decode;
+        }
+        let seal = {
             let out = Place { buf: quote!(__out), buf_ref: quote!(__out), hoisted: false };
-            let prefix = self.prefix_value.map(|v| {
-                let access = self.prefix_window();
-                let super::access::Access::Window { reg, .. } = &access else {
-                    unreachable!("prefix_window builds a window")
-                };
-                let v = super::access::win_literal(*reg, v);
-                self.store(&access, &out, quote!(#v))
-            });
+            let prefix = self.prefix_store(&out);
             let magic = self.magic_writes();
             let sums = self.checksum_writes();
             quote! {
@@ -138,15 +160,9 @@ impl Plan<'_> {
                     #sums
                 }
             }
-        });
+        };
         quote! {
-            /// Decode every field into the owned type, without the record's checks.
-            ///
-            /// [`verify`](Self::verify) runs them.
-            #[must_use]
-            pub fn decode(&self) -> #owned {
-                #decoded
-            }
+            #decode
 
             /// Run the checks `decode` on the owned type runs, over the bytes as they are now.
             ///
@@ -154,9 +170,8 @@ impl Plan<'_> {
             ///
             /// The first check the bytes fail.
             #[inline]
-            pub fn verify(&self) -> ::core::result::Result<(), #root::ParseError> {
+            pub fn verify(#this) -> ::core::result::Result<(), #root::ParseError> {
                 let wire = &self.0;
-                let _ = wire;
                 #magic
                 #prefix
                 #sums
@@ -198,24 +213,24 @@ impl Plan<'_> {
 
 fn view_shell(
     vis: &syn::Visibility,
-    (owned, refuses): (&syn::Ident, bool),
+    (owned, tried): (&syn::Ident, Option<TokenStream>),
     view: &syn::Ident,
     wire_bytes: usize,
     field_names: &[&syn::Ident],
-    accessors: TokenStream,
+    (accessors, decode, verify): (TokenStream, TokenStream, TokenStream),
     root: &Root,
 ) -> TokenStream {
-    let view_str = view.to_string();
+    let (view_str, wire_bytes) = (view.to_string(), size(wire_bytes));
     // A view holds encoded bytes, so it comes from an owned record its encode refuses only by
     // `TryFrom`.
-    let from_owned = if refuses {
+    let from_owned = if let Some(tried) = tried {
         quote! {
             #[automatically_derived]
             impl ::core::convert::TryFrom<&#owned> for #view {
                 type Error = #root::EncodeError;
 
                 fn try_from(owned: &#owned) -> ::core::result::Result<Self, Self::Error> {
-                    ::core::result::Result::Ok(Self(owned.__layline_encode()?))
+                    ::core::result::Result::Ok(Self(#tried?))
                 }
             }
         }
@@ -224,7 +239,7 @@ fn view_shell(
             #[automatically_derived]
             impl ::core::convert::From<&#owned> for #view {
                 fn from(owned: &#owned) -> Self {
-                    Self(owned.encode())
+                    Self(<#owned as #root::Layout>::encode(owned))
                 }
             }
         }
@@ -259,7 +274,7 @@ fn view_shell(
 
             /// View borrowed wire bytes.
             #[must_use]
-            pub fn from_wire(wire: &[::core::primitive::u8; #wire_bytes]) -> &Self {
+            pub const fn from_wire(wire: &[::core::primitive::u8; #wire_bytes]) -> &Self {
                 // SAFETY: `Self` is `#[repr(transparent)]` over `[u8; WIRE_BYTES]`.
                 unsafe { &*::core::ptr::from_ref(wire).cast::<Self>() }
             }
@@ -285,36 +300,28 @@ fn view_shell(
             type Owned = #owned;
 
             fn from_slice(bytes: &[::core::primitive::u8]) -> ::core::option::Option<&Self> {
-                match <&[::core::primitive::u8; #wire_bytes]>::try_from(bytes) {
-                    ::core::result::Result::Ok(wire) => {
-                        ::core::option::Option::Some(Self::from_wire(wire))
-                    }
-                    ::core::result::Result::Err(_) => ::core::option::Option::None,
-                }
+                <&[::core::primitive::u8; #wire_bytes]>::try_from(bytes).ok().map(Self::from_wire)
             }
 
             fn from_slice_mut(
                 bytes: &mut [::core::primitive::u8],
             ) -> ::core::option::Option<&mut Self> {
-                match <&mut [::core::primitive::u8; #wire_bytes]>::try_from(bytes) {
-                    ::core::result::Result::Ok(wire) => {
-                        ::core::option::Option::Some(Self::from_wire_mut(wire))
-                    }
-                    ::core::result::Result::Err(_) => ::core::option::Option::None,
-                }
+                <&mut [::core::primitive::u8; #wire_bytes]>::try_from(bytes)
+                    .ok()
+                    .map(Self::from_wire_mut)
             }
 
             fn as_wire(&self) -> &[::core::primitive::u8] {
-                let wire: &[::core::primitive::u8; #wire_bytes] = #view::as_wire(self);
+                let wire: &[::core::primitive::u8; #wire_bytes] = Self::as_wire(self);
                 wire
             }
 
             fn decode(&self) -> Self::Owned {
-                #view::decode(self)
+                #decode
             }
 
             fn verify(&self) -> ::core::result::Result<(), #root::ParseError> {
-                #view::verify(self)
+                #verify
             }
         }
 

@@ -40,7 +40,7 @@ use crate::root::Prelude;
 use crate::walk::derive_attr;
 #[cfg(feature = "emit")]
 use crate::walk::doc_attr;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{doc_lines, references, row, scalar_ty};
 use crate::{Endian, Error, MessageDef, Root};
 
@@ -67,7 +67,7 @@ pub struct MessageParts {
     ///
     /// One per [`Segment::Block`](crate::Segment::Block), per fixed optional field and per checksum field.
     pub blocks: TokenStream,
-    /// `impl Message for Name { const SEGMENTS; fn decode_with_nested; fn encode_into_with }`.
+    /// `impl Message for Name { const SEGMENTS; fn decode_from; fn encode_into_with }`.
     pub codec: TokenStream,
 }
 
@@ -80,10 +80,11 @@ pub struct MessageParts {
 pub(crate) fn emit_message(
     m: &MessageDef,
     derives: &[Derive],
+    eq: bool,
     root: &Root,
 ) -> Result<(TokenStream, Vec<row::SegmentDef>), Error> {
     let name = ident(&m.name);
-    let der = derive_attr(derives, &m.derives)?;
+    let der = derive_attr(derives, &m.derives, eq)?;
     let doc = doc_attr(&m.doc);
     let (MessageParts { fields, checks, blocks, codec }, rows) = lower_message(m, derives, root)?;
     let checks = checks.into_iter().map(|c| c.tokens);
@@ -181,11 +182,8 @@ fn lower_message(
     let decode = quote! {
         #parse_order
         #too_deep
-        let __body = body;
-        let mut __at = 0usize;
-        let mut __hi = 0usize;
         #parse
-        #ok((Self { #build }, __hi))
+        #ok(Self { #build })
     };
     let own = refusal(refuses_itself(&bytes), &item.via);
     let buffered = quote!(#root::EncodeError);
@@ -228,14 +226,14 @@ fn lower_message(
             &own,
             &item.links,
             &refuse::End::default(),
-            (&named.0, &named.1),
+            (&named.0, &named.0, &named.1),
             owner,
             root,
         );
         let constants = quote!(#node #encode_fallible);
         let inherent_ref = inherent_encodes(&fallible, &of, None, root);
-        // A borrowing message is never held, so its stream is its own bytes.
-        let origin = mentions(&decode, "__origin").then(|| quote!(let __origin: #usize = 0;));
+        // A borrowing message is never held, so it decodes at depth zero in a stream of its own.
+        let depth = mentions(&parse, "__depth").then(|| quote!(let __depth: #u32 = 0;));
         let stream = mentions(&encode, "__stream").then(|| quote!(let __stream = out.len();));
         let lifetime = syn::Lifetime::new(&format!("'{lifetime}"), proc_macro2::Span::call_site());
         let codec = quote! {
@@ -249,18 +247,18 @@ fn lower_message(
 
                 #constants
 
-                fn decode(body: &#lifetime [#u8]) -> #result<(Self, #usize), #root::ParseError> {
-                    let __depth: #u32 = 0;
-                    let __ctx = ();
-                    #origin
-                    #decode
+                fn decode(__bytes: &#lifetime [#u8]) -> #result<(Self, #usize), #root::ParseError> {
+                    #parse_order
+                    #depth
+                    let __r = &mut #root::Reader::new(__bytes);
+                    #parse
+                    #ok((Self { #build }, __r.high()))
                 }
 
                 fn encode_into<__B: #root::Buffer>(
                     &self,
                     out: &mut __B,
                 ) -> #result<(), #buffered> {
-                    let __ctx = ();
                     #stream
                     #encode
                 }
@@ -275,7 +273,7 @@ fn lower_message(
         &own,
         &item.links,
         &end,
-        (&quote!(#name), &quote!(#root::Message)),
+        (&quote!(#name), &quote!(Self), &quote!(#root::Message)),
         owner,
         root,
     );
@@ -290,7 +288,6 @@ fn lower_message(
             param,
             decode,
             encode,
-            &buffered,
             &quote!(#root::Message),
             (quote!(), quote!()),
             root,
@@ -298,7 +295,7 @@ fn lower_message(
         _ => (decode, encode, quote!()),
     };
     let of = quote!(#root::Message);
-    let decode_methods = decode_methods(&of, &decode, (&quote!(), &quote!()), root);
+    let decode_methods = decode_methods(&decode, &quote!(), root);
     let encode_methods = encode_methods(&of, &encode, &buffered, root);
     let codec = quote! {
         #ctx_decl
@@ -335,7 +332,7 @@ pub(super) fn max_depth(depth: Option<u32>, root: &Root) -> TokenStream {
     let u32 = root.prelude().u32;
     match depth {
         Some(n) => {
-            let n = proc_macro2::Literal::u32_unsuffixed(n);
+            let n = int(n);
             quote! { const MAX_DEPTH: #u32 = #n; }
         }
         None => quote!(),
@@ -381,7 +378,12 @@ pub(super) fn inherent_encodes(
     };
     let into_doc = doc_lines(&format!("Append the wire bytes to `out`.\n\n{errors}"));
     // A `Result` is already `#[must_use]`.
-    let must_use = (refuse::known(fallible) == Some(false)).then(|| quote!(#[must_use]));
+    let must_use = match refuse::known(fallible) {
+        Some(false) => quote!(#[must_use]),
+        Some(true) => quote!(),
+        // Which of the two the type is, only its holdings say: a reason satisfies either.
+        None => quote!(#[must_use = "the bytes, or why the value has none"]),
+    };
     let vec_doc = doc_lines(&format!("The wire bytes, in a new vector.{vec_doc}"));
     match needs {
         None => quote! {
@@ -470,8 +472,8 @@ pub(super) fn names_order(body: &TokenStream) -> bool {
 }
 
 /// Whether `body` names the identifier `name` anywhere: a hidden local it needs bound, such as
-/// `__origin` or `__stream`.
-pub(super) fn mentions(body: &TokenStream, name: &str) -> bool {
+/// `__stream`.
+pub(crate) fn mentions(body: &TokenStream, name: &str) -> bool {
     body.clone().into_iter().any(|t| match t {
         proc_macro2::TokenTree::Ident(i) => i == name,
         proc_macro2::TokenTree::Group(g) => mentions(&g.stream(), name),
@@ -479,31 +481,41 @@ pub(super) fn mentions(body: &TokenStream, name: &str) -> bool {
     })
 }
 
+/// `body` with `with` in place of every identifier `name`.
+pub(super) fn substitute(body: TokenStream, name: &str, with: &TokenStream) -> TokenStream {
+    body.into_iter()
+        .flat_map(|t| match t {
+            proc_macro2::TokenTree::Ident(i) if i == name => with.clone(),
+            proc_macro2::TokenTree::Group(g) => {
+                let mut inner =
+                    proc_macro2::Group::new(g.delimiter(), substitute(g.stream(), name, with));
+                inner.set_span(g.span());
+                proc_macro2::TokenTree::Group(inner).into()
+            }
+            other => other.into(),
+        })
+        .collect()
+}
+
 /// An item whose order is the parameter `param`: `decode` and `encode` bodies generic over `__O`,
 /// and the trait methods that pick `Be` or `Le` once from the context.
 ///
-/// `of` is the trait, and `lead` the parameters decode takes before `body`, declared and passed:
-/// a catalogue's discriminant.
-#[allow(clippy::too_many_arguments)]
+/// `of` is the trait, and `lead` the parameters decode takes before the reader, declared and
+/// passed: a catalogue's discriminant.
 pub(super) fn held_order(
     name: &proc_macro2::Ident,
     param: &str,
     decode: TokenStream,
     encode: TokenStream,
-    buffered: &TokenStream,
     of: &TokenStream,
     (lead_decl, lead): (TokenStream, TokenStream),
     root: &Root,
 ) -> (TokenStream, TokenStream, TokenStream) {
-    let Prelude { result, u8, u32, usize, .. } = root.prelude();
+    let Prelude { result, u32, usize, .. } = root.prelude();
     let p = ident(param);
     let (be, le) = (quote!(#root::__private::Be), quote!(#root::__private::Le));
     let order = quote!(#root::__private::ByteOrder);
-    // The stream's origin and start pass through, where the bodies read them.
-    let (origin_decl, origin) = match mentions(&decode, "__origin") {
-        true => (quote!(__origin: #usize,), quote!(__origin,)),
-        false => (quote!(), quote!()),
-    };
+    // The stream's start passes through, where the body reads it.
     let (stream_decl, stream) = match mentions(&encode, "__stream") {
         true => (quote!(__stream: #usize,), quote!(__stream,)),
         false => (quote!(), quote!()),
@@ -514,11 +526,10 @@ pub(super) fn held_order(
             #[doc(hidden)]
             fn __layline_decode<__O: #order>(
                 #lead_decl
-                body: &[#u8],
+                __r: &mut #root::Reader<'_>,
                 __depth: #u32,
-                #origin_decl
                 __ctx: <Self as #of>::Ctx,
-            ) -> #result<(Self, #usize), #root::ParseError> {
+            ) -> #result<Self, #root::ParseError> {
                 #decode
             }
 
@@ -529,7 +540,7 @@ pub(super) fn held_order(
                 out: &mut __B,
                 #stream_decl
                 __ctx: <Self as #of>::Ctx,
-            ) -> #result<(), #buffered> {
+            ) -> #result<(), #root::EncodeError> {
                 #encode
             }
         }
@@ -537,9 +548,9 @@ pub(super) fn held_order(
     (
         quote! {
             if __ctx.#p {
-                Self::__layline_decode::<#be>(#lead body, __depth, #origin __ctx)
+                Self::__layline_decode::<#be>(#lead __r, __depth, __ctx)
             } else {
-                Self::__layline_decode::<#le>(#lead body, __depth, #origin __ctx)
+                Self::__layline_decode::<#le>(#lead __r, __depth, __ctx)
             }
         },
         quote! {
@@ -593,53 +604,24 @@ pub(super) fn context_struct(owner: &str, needs: &[crate::Param]) -> TokenStream
         impl #name {
             #[doc = #new_doc]
             #[must_use]
-            pub fn new(#(#args)*) -> Self {
+            pub const fn new(#(#args)*) -> Self {
                 Self { #(#inits)* }
             }
         }
     }
 }
 
-/// The trait `of`'s decode methods for the body `decode`: `decode_with_nested` alone, or where the
-/// body reads `__origin`, `decode_in_stream` with the body, and `decode_with_nested` passing it
-/// the origin of a decode that starts here. `lead` is what decode takes before `body`, declared
-/// and passed: a catalogue's discriminant.
-pub(super) fn decode_methods(
-    of: &TokenStream,
-    decode: &TokenStream,
-    (lead_decl, lead): (&TokenStream, &TokenStream),
-    root: &Root,
-) -> TokenStream {
-    let Prelude { result, u8, u32, usize, .. } = root.prelude();
-    if !mentions(decode, "__origin") {
-        return quote! {
-            fn decode_with_nested(
-                #lead_decl
-                body: &[#u8],
-                __depth: #u32,
-                __ctx: Self::Ctx,
-            ) -> #result<(Self, #usize), #root::ParseError> {
-                #decode
-            }
-        };
-    }
+/// The trait `of`'s `decode_from` for the body `decode`. `lead` is what decode takes before the
+/// reader, declared: a catalogue's discriminant.
+pub(super) fn decode_methods(decode: &TokenStream, lead: &TokenStream, root: &Root) -> TokenStream {
+    let Prelude { result, u32, .. } = root.prelude();
     quote! {
-        fn decode_with_nested(
-            #lead_decl
-            body: &[#u8],
+        fn decode_from(
+            #lead
+            __r: &mut #root::Reader<'_>,
             __depth: #u32,
             __ctx: Self::Ctx,
-        ) -> #result<(Self, #usize), #root::ParseError> {
-            <Self as #of>::decode_in_stream(#lead body, __depth, 0, __ctx)
-        }
-
-        fn decode_in_stream(
-            #lead_decl
-            body: &[#u8],
-            __depth: #u32,
-            __origin: #usize,
-            __ctx: Self::Ctx,
-        ) -> #result<(Self, #usize), #root::ParseError> {
+        ) -> #result<Self, #root::ParseError> {
             #decode
         }
     }
@@ -655,10 +637,12 @@ pub(super) fn encode_methods(
 ) -> TokenStream {
     let Prelude { result, usize, .. } = root.prelude();
     if !mentions(encode, "__stream") {
+        // A message with no field writes nothing.
+        let out = if mentions(encode, "out") { quote!(out) } else { quote!(_) };
         return quote! {
             fn encode_into_with<__B: #root::Buffer>(
                 &self,
-                out: &mut __B,
+                #out: &mut __B,
                 __ctx: Self::Ctx,
             ) -> #result<(), #buffered> {
                 #encode

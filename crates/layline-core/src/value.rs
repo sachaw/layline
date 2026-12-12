@@ -173,6 +173,123 @@ pub fn any_bit(a: Option<i64>) -> Option<bool> {
     Some(a? != 0)
 }
 
+/// `mask` where `set`, and no bits otherwise.
+#[must_use]
+pub fn when<T: Default>(set: bool, mask: T) -> T {
+    if set { mask } else { T::default() }
+}
+
+/// A scalar as the bits a bit-addressed field holds, low bit first.
+pub trait Raw: Sized {
+    /// The scalar in the low `bits` of `raw`.
+    fn from_raw(raw: u64, bits: u32) -> Self;
+
+    /// The scalar's bits, with a signed one extended to 64.
+    fn raw(self) -> u64;
+}
+
+/// An unsigned integer narrowed to `T`.
+pub trait Low<T> {
+    /// The low bits of the integer, as many as `T` holds.
+    fn low(self) -> T;
+}
+
+macro_rules! low {
+    ($($from:ty => $($to:ty),*;)*) => {$($(
+        impl Low<$to> for $from {
+            #[inline]
+            fn low(self) -> $to {
+                self as $to
+            }
+        }
+    )*)*};
+}
+
+low! {
+    u16 => u8;
+    u32 => u8, u16;
+    u64 => u8, u16, u32;
+    u128 => u8, u16, u32, u64;
+}
+
+macro_rules! raw_unsigned {
+    ($($t:ty),*) => {$(
+        impl Raw for $t {
+            #[inline]
+            fn from_raw(raw: u64, _: u32) -> Self {
+                raw as Self
+            }
+
+            fn raw(self) -> u64 {
+                u64::from(self)
+            }
+        }
+    )*};
+}
+
+macro_rules! raw_signed {
+    ($($t:ty),*) => {$(
+        impl Raw for $t {
+            #[inline]
+            fn from_raw(raw: u64, bits: u32) -> Self {
+                i64::from_raw(raw, bits) as Self
+            }
+
+            fn raw(self) -> u64 {
+                i64::from(self).cast_unsigned()
+            }
+        }
+    )*};
+}
+
+raw_unsigned!(u8, u16, u32);
+raw_signed!(i8, i16, i32);
+
+impl Raw for u64 {
+    #[inline]
+    fn from_raw(raw: u64, _: u32) -> Self {
+        raw
+    }
+
+    fn raw(self) -> u64 {
+        self
+    }
+}
+
+impl Raw for i64 {
+    #[inline]
+    fn from_raw(raw: u64, bits: u32) -> Self {
+        let spare = 64u32.saturating_sub(bits) % 64;
+        (raw.cast_signed() << spare) >> spare
+    }
+
+    fn raw(self) -> u64 {
+        self.cast_unsigned()
+    }
+}
+
+impl Raw for f32 {
+    #[inline]
+    fn from_raw(raw: u64, bits: u32) -> Self {
+        Self::from_bits(u32::from_raw(raw, bits))
+    }
+
+    fn raw(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+}
+
+impl Raw for f64 {
+    #[inline]
+    fn from_raw(raw: u64, _: u32) -> Self {
+        Self::from_bits(raw)
+    }
+
+    fn raw(self) -> u64 {
+        self.to_bits()
+    }
+}
+
 /// A number encode works an expression back from: a length or count, or a discriminant.
 pub trait Wide: Copy {
     /// The number as an `i64`. A length past `i64::MAX` cannot be in memory.
@@ -192,9 +309,8 @@ impl Wide for i32 {
 }
 
 impl Wide for usize {
-    #[allow(clippy::cast_possible_wrap)]
     fn wide(self) -> i64 {
-        self as i64
+        i64::try_from(self).unwrap_or(i64::MAX)
     }
 }
 
@@ -347,7 +463,6 @@ pub mod real {
     /// `a as i64`: rounded toward zero, and `None` for NaN, an infinity, or a real outside `i64`,
     /// where Rust's `as` would saturate.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn int(a: Option<f64>) -> Option<i64> {
         // -2^63 and 2^63, exactly.
         const LO: f64 = -9_223_372_036_854_775_808.0;
@@ -359,7 +474,6 @@ pub mod real {
 
     /// `a as f64`: the nearest real, as Rust's `as` rounds.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn of(a: Option<i64>) -> Option<f64> {
         Some(a? as f64)
     }
@@ -397,7 +511,6 @@ pub mod real {
     impl FromReal for f32 {
         /// The nearest `f32`, or `None` for a finite real past `f32`'s range, which would round
         /// to an infinity.
-        #[allow(clippy::cast_possible_truncation)]
         fn from_real(a: f64) -> Option<Self> {
             let narrow = a as f32;
             if narrow.is_infinite() && a.is_finite() { None } else { Some(narrow) }

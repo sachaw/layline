@@ -2,12 +2,10 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/text.rs"]
-mod codecs;
+use layline_test_support::codecs;
 
 use layline::table::{By, Discriminant, Presence, Span, Start};
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::fixtures;
 
 use fixtures::{Body, Ping, Pong, Switched};
 use layline::{Choice, Layout, Message, table::fixed_bits};
@@ -341,7 +339,7 @@ fn a_run_the_wire_places_has_no_position_only_a_field_that_carries_one() {
 fn a_block_row_carries_the_layout_table_the_walk_reads_it_through() {
     let row = <Counted as Message>::SEGMENTS[0];
     // The row's `fields` is the same slice as the generated block's `FIELDS`.
-    assert!(core::ptr::eq(row.fields, <__CountedBlock0 as Layout>::FIELDS));
+    assert!(core::ptr::eq(row.fields, <__CountedBlock0 as layline::__private::Block>::FIELDS));
     assert_eq!(row.fields.len(), 2);
     assert_eq!(layline::table::check_layout(row.fields, 48), Ok(()));
 }

@@ -6,8 +6,7 @@
 
 use layline::{EncodeError, Layout, Message, ParseError, Stated};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 const FLAG_EXT: u8 = 0x04;
 const PDW: u8 = 1;
@@ -220,21 +219,21 @@ fn random_values_round_trip_or_are_refused() {
     let mut r = rng::Rng(0x0e1e_c7ed_0000_0b0b);
     let mut wrote = 0;
     for _ in 0..4096 {
-        let n = |r: &mut rng::Rng, m: u64| (r.next() % m) as usize;
-        let ext = (r.next().is_multiple_of(2)).then(|| r.next() as u16);
+        let n = |r: &mut rng::Rng, m: u64| (r.word() % m) as usize;
+        let ext = (r.word().is_multiple_of(2)).then(|| r.word() as u16);
         let c =
-            Compound { has_ext: r.next().is_multiple_of(2), payload_type: n(&mut r, 5) as u8, ext };
+            Compound { has_ext: r.word().is_multiple_of(2), payload_type: n(&mut r, 5) as u8, ext };
         let k = Checked {
             rows: n(&mut r, 4) as u8,
             cols: n(&mut r, 4) as u8,
             cells: vec![0; n(&mut r, 10)],
         };
         let a = Affine {
-            pairs: r.next() as u8,
+            pairs: r.word() as u8,
             items: vec![1; n(&mut r, 8)],
-            order: r.next() as u8,
+            order: r.word() as u8,
             grid: vec![2; n(&mut r, 17)],
-            words: r.next() as u8,
+            words: r.word() as u8,
             tail: vec![3; n(&mut r, 24)],
         };
         if let Ok(wire) = c.encode() {
@@ -407,13 +406,13 @@ fn random_bytes_with_one_length_for_two_values_decode_to_what_encodes_back() {
     let mut r = rng::Rng(0x0e1e_c7ed_0000_0c0c);
     let mut read = 0;
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; 13 + (r.next() % 20) as usize];
+        let mut buf = vec![0u8; 13 + (r.word() % 20) as usize];
         r.fill(&mut buf);
         buf[12] %= 8;
         for b in &mut buf[13..] {
             *b &= 0x7F;
         }
-        let ctx = RfextgeoExtCtx { extension_len: (r.next() % 9) as u16 };
+        let ctx = RfextgeoExtCtx { extension_len: (r.word() % 9) as u16 };
         if let Ok((ext, used)) = RfextgeoExt::decode_with(&buf, ctx) {
             assert_eq!(ext.encode_with(ctx).unwrap(), &buf[..used]);
             read += 1;

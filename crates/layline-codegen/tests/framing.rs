@@ -1,13 +1,10 @@
 //! Framing in the model: a prefix on a count or length, a presence prefix, and a framing field,
 //! which encode writes and an attribute must.
 
-#[path = "support/mod.rs"]
-mod support;
-
 use layline_codegen::{
     BitOrder, Collection, Count, Expr, Field, Invalid, Kind, Len, Presence, Scalar, Segment,
 };
-use support::{bytes, msg, u, validate_layout, validate_message};
+use layline_test_support::model::{bytes, msg, u, validate_layout, validate_message};
 
 fn text(repr: Scalar) -> Kind {
     Kind::Text { len: Len::Prefix { repr, cap: None }, codec: None }

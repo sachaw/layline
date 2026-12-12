@@ -1,9 +1,9 @@
-use proc_macro2::{Literal, TokenStream};
+use proc_macro2::TokenStream;
 use quote::quote;
 
 #[cfg(feature = "emit")]
 use super::derive_attr;
-use super::tokens::ident;
+use super::tokens::{ident, int};
 use super::{doc_attr, emit_field, endian_arg, path};
 use crate::Derive;
 use crate::root::Prelude;
@@ -29,7 +29,7 @@ pub fn layout_parts(l: &LayoutDef, derives: &[Derive], root: &Root) -> Result<La
 
     let c = &l.container;
     let key = ident(c.unit().keyword());
-    let units = Literal::u64_unsuffixed(c.units());
+    let units = int(c.units());
     let endian = endian_arg(c.endian());
     let order = (c.order() == Some(BitOrder::Msb)).then(|| quote! { , order = msb });
     let (prefix, prefix_value) = match c {
@@ -37,7 +37,7 @@ pub fn layout_parts(l: &LayoutDef, derives: &[Derive], root: &Root) -> Result<La
             (None, None)
         }
         Container::Word { prefix, prefix_value, .. } => {
-            let n = Literal::u64_unsuffixed(*prefix);
+            let n = int(*prefix);
             let value = prefix_value.map(|v| {
                 let width = *prefix as usize;
                 let v: TokenStream = format!("0b{v:0width$b}").parse().expect("a binary literal");
@@ -70,10 +70,11 @@ pub fn layout_parts(l: &LayoutDef, derives: &[Derive], root: &Root) -> Result<La
 pub(crate) fn emit_layout(
     l: &LayoutDef,
     derives: &[Derive],
+    eq: bool,
     root: &Root,
 ) -> Result<TokenStream, Error> {
     let name = ident(&l.name);
-    let der = derive_attr(derives, &l.derives)?;
+    let der = derive_attr(derives, &l.derives, eq)?;
     let doc = doc_attr(&l.doc);
     let LayoutParts { attrs, fields } = layout_parts(l, derives, root)?;
     Ok(quote! {
@@ -104,10 +105,11 @@ pub struct EnumParts {
 /// [`Error::Invalid`], naming the enumeration, when [`validate`](crate::validate()) refuses it.
 pub fn enum_parts(e: &EnumDef, root: &Root) -> Result<EnumParts, Error> {
     let Prelude { u32, u64, i64, .. } = root.prelude();
+    let raw = quote!(#root::__private::value::Raw);
     crate::validate::validate_enum(e).map_err(|why| Error::Invalid(e.name.clone(), why))?;
     let name = ident(&e.name);
     let repr = root.prelude().primitive(e.repr.primitive());
-    let bits = Literal::u32_suffixed(match e.repr {
+    let bits = int(match e.repr {
         Scalar::U(n) | Scalar::I(n) => n as u32,
         _ => 32,
     });
@@ -128,9 +130,11 @@ pub fn enum_parts(e: &EnumDef, root: &Root) -> Result<EnumParts, Error> {
         quote! { #odoc #other(#repr), }
     });
 
-    let from_arms = e.variants.iter().map(|v| {
+    // A closed enum lists every value, so the arm left over is the first variant's own.
+    let listed = usize::from(other_ident.is_none());
+    let from_arms = e.variants.iter().skip(listed).map(|v| {
         let variant = ident(&v.name);
-        let lit = Literal::i64_unsuffixed(v.value);
+        let lit = int(v.value);
         quote! { #lit => Self::#variant, }
     });
     let from_fallback = match &other_ident {
@@ -142,14 +146,14 @@ pub fn enum_parts(e: &EnumDef, root: &Root) -> Result<EnumParts, Error> {
     };
     let to_arms = e.variants.iter().map(|v| {
         let variant = ident(&v.name);
-        let lit = Literal::i64_unsuffixed(v.value);
+        let lit = int(v.value);
         quote! { Self::#variant => #lit, }
     });
     let to_fallback = other_ident.as_ref().map(|other| quote! { Self::#other(raw) => *raw, });
 
     let code_arms = e.variants.iter().map(|v| {
         let variant = ident(&v.name);
-        let lit = Literal::i64_unsuffixed(v.value);
+        let lit = int(v.value);
         quote! { Self::#variant => #lit, }
     });
     let code_fallback = other_ident.as_ref().map(|other| quote! { Self::#other(raw) => raw, });
@@ -163,26 +167,26 @@ pub fn enum_parts(e: &EnumDef, root: &Root) -> Result<EnumParts, Error> {
             impl #root::FieldCodec for #name {
                 const BITS: #u32 = #bits;
                 fn from_raw(raw: #u64) -> Self {
-                    match raw as #repr {
+                    match <#repr as #raw>::from_raw(raw, #bits) {
                         #(#from_arms)*
                         #from_fallback
                     }
                 }
                 fn to_raw(&self) -> #u64 {
-                    (match self {
+                    <#repr as #raw>::raw(match self {
                         #(#to_arms)*
                         #to_fallback
-                    }) as #u64
+                    })
                 }
             }
 
             impl #root::WireInt for #name {
                 fn to_i64(&self) -> #i64 {
-                    <Self as #root::FieldCodec>::to_raw(self) as #i64
+                    <#i64 as #raw>::from_raw(<Self as #root::FieldCodec>::to_raw(self), 64)
                 }
 
                 fn from_i64(n: #i64) -> Self {
-                    <Self as #root::FieldCodec>::from_raw(n as #u64)
+                    <Self as #root::FieldCodec>::from_raw(<#i64 as #raw>::raw(n))
                 }
             }
         },
@@ -212,11 +216,12 @@ pub fn enum_parts(e: &EnumDef, root: &Root) -> Result<EnumParts, Error> {
 pub(crate) fn emit_enum(
     e: &EnumDef,
     derives: &[Derive],
+    eq: bool,
     root: &Root,
 ) -> Result<TokenStream, Error> {
     let name = ident(&e.name);
     default_agrees(e, derives)?;
-    let der = derive_attr(derives, &e.derives)?;
+    let der = derive_attr(derives, &e.derives, eq)?;
     let doc = doc_attr(&e.doc);
     let EnumParts { variants, codec, .. } = enum_parts(e, root)?;
     Ok(quote! {
@@ -280,7 +285,7 @@ pub fn dispatch_parts(d: &DispatchDef, root: &Root) -> Result<DispatchParts, Err
         let doc = doc_attr(&a.doc);
         let variant = ident(&a.name);
         let ty = path(&a.ty);
-        let id = Literal::i64_unsuffixed(a.id);
+        let id = int(a.id);
         quote! { #doc #[value(#id)] #variant(#ty), }
     });
     let other = ident(&d.other);
@@ -292,7 +297,7 @@ pub fn dispatch_parts(d: &DispatchDef, root: &Root) -> Result<DispatchParts, Err
         None => quote!(#vec<#u8>),
     };
     let prefix = (d.prefix > 0).then(|| {
-        let k = Literal::u32_unsuffixed(d.prefix);
+        let k = int(d.prefix);
         quote! { , prefix = #k }
     });
     let other_doc = doc_attr(&Some(
@@ -321,10 +326,11 @@ pub fn dispatch_parts(d: &DispatchDef, root: &Root) -> Result<DispatchParts, Err
 pub(crate) fn emit_dispatch(
     d: &DispatchDef,
     derives: &[Derive],
+    eq: bool,
     root: &Root,
 ) -> Result<TokenStream, Error> {
     let name = ident(&d.name);
-    let der = derive_attr(derives, &d.derives)?;
+    let der = derive_attr(derives, &d.derives, eq)?;
     let doc = doc_attr(&d.doc);
     let DispatchParts { arms, attrs } = dispatch_parts(d, root)?;
     Ok(quote! {
@@ -377,7 +383,7 @@ mod tests {
         }
         assert_eq!(fields, "pub value : u32 ,");
 
-        let whole = emit_layout(&l, &["serde::Serialize".into()], &Root::default())
+        let whole = emit_layout(&l, &["serde::Serialize".into()], false, &Root::default())
             .expect("it tiles")
             .to_string();
         assert!(whole.contains("Debug , Clone , PartialEq , serde :: Serialize"), "{whole}");
@@ -411,7 +417,7 @@ mod tests {
         assert!(code.contains("Self :: Other (raw) => raw"), "{code}");
         assert!(parts.codec.to_string().contains("Self :: Other (raw) => * raw"));
 
-        let whole = emit_enum(&e, &[], &Root::default()).expect("a catalogue").to_string();
+        let whole = emit_enum(&e, &[], false, &Root::default()).expect("a catalogue").to_string();
         assert!(!whole.contains("fn code"), "a whole-item emission is unchanged by it:\n{whole}");
         assert!(whole.contains(&parts.codec.to_string()), "{whole}");
     }

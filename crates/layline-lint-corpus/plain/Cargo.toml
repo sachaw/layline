@@ -1,0 +1,19 @@
+[package]
+name = "layline-lint-corpus-plain"
+description = "The layline derives as a library, which writes a declaration's expansions out as plain source."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+layline-codegen = { path = "../../layline-codegen", default-features = false, features = ["walk"] }
+prettyplease = "0.3"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "3", features = ["full"] }

@@ -1,6 +1,6 @@
 //! Derived numbers on encode: their values, range checks, and slots filled in once known.
 
-use proc_macro2::{Ident, Literal, TokenStream};
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use super::body::{Own, Walk};
@@ -9,12 +9,12 @@ use super::eval::solve;
 use super::repeat::element_width;
 use super::text::text_wire_len;
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int, int_as};
 use crate::walk::{Derived, SlotOf, path};
 use crate::{Error, Expr, Kind, Root, Segment};
 
 /// The `bool` a derived flag holds. Presence is the only derivation that is not a number.
-pub(super) fn derived_flag(d: &Derived, own: Own) -> Option<TokenStream> {
+pub(super) fn derived_flag(d: &Derived, own: Own<'_>) -> Option<TokenStream> {
     match d {
         Derived::Presence { of, set } => {
             let opt = own.get(of);
@@ -30,11 +30,11 @@ pub(super) fn derived_flag(d: &Derived, own: Own) -> Option<TokenStream> {
 /// [`Presence`](Derived::Presence) is a flag: use [`derived_flag`].
 pub(super) fn derived_value(
     d: &Derived,
-    own: Own,
+    own: Own<'_>,
     field: &str,
     root: &Root,
 ) -> Result<TokenStream, Error> {
-    let Prelude { some, none, .. } = root.prelude();
+    let Prelude { some, .. } = root.prelude();
     Ok(match d {
         Derived::Count { of, by, cap } => {
             let coll = own.by_ref(of);
@@ -53,37 +53,43 @@ pub(super) fn derived_value(
             inverted(by, quote!(#arm), cap.map(|cap| (cap, of.as_str())), field, root)?
         }
         Derived::Discriminant { of, field: held_field, by, framing } => {
-            let body = own.get(of);
+            let body = own.by_ref(of);
             let chosen = inverted(by, quote!(__d), None, field, root)?;
             // The open arm's discriminant is the field's own, and a framing field holds none.
             let open = if *framing {
                 let err = root.prelude().err;
                 quote! { return #err(#root::EncodeError::Unstated { field: #held_field }) }
             } else {
-                let held = own.get(held_field);
-                quote!(#root::WireInt::to_i64(&#held))
+                let held = own.by_ref(held_field);
+                quote!(#root::WireInt::to_i64(#held))
             };
-            quote! {
-                match #root::Choice::discriminant(&#body) {
-                    #some(__d) => #chosen,
-                    #none => #open,
+            // Where neither side can refuse, the choice between them is one expression.
+            if super::refuse::refuses_itself(&chosen) || super::refuse::refuses_itself(&open) {
+                quote! {
+                    if let #some(__d) = #root::Choice::discriminant(#body) {
+                        #chosen
+                    } else {
+                        #open
+                    }
                 }
+            } else {
+                quote!(#root::Choice::discriminant(#body).map_or_else(|| #open, |__d| #chosen))
             }
         }
         Derived::Flags { field, bits, framing } => {
-            let held = own.get(field);
             let masks: Vec<TokenStream> = bits.iter().map(|(m, ..)| mask_tokens(m, root)).collect();
             let set = bits.iter().zip(&masks).map(|((_, of, set), mask)| {
                 let opt = own.get(of);
                 let marked = if *set { quote!(#opt.is_some()) } else { quote!(#opt.is_none()) };
-                quote!((if #marked { #mask } else { 0 }))
+                quote!(#root::__private::value::when(#marked, #mask))
             });
             // A framing word holds no other bits, so it is the masks alone.
             if *framing {
                 quote!(#(#set)|*)
             } else {
+                let held = own.by_ref(field);
                 quote! {
-                    (#root::WireInt::to_i64(&#held) & !(#(#masks)|*)) #(| #set)*
+                    (#root::WireInt::to_i64(#held) & !(#(#masks)|*)) #(| #set)*
                 }
             }
         }
@@ -103,7 +109,7 @@ pub(super) fn derived_value(
 pub(super) fn mask_tokens(mask: &Expr, root: &Root) -> TokenStream {
     match (mask.fold(), mask) {
         (Some(n), _) => {
-            let n = Literal::i64_unsuffixed(n);
+            let n = int(n);
             quote!(#n)
         }
         (None, Expr::Const(c)) => {
@@ -129,7 +135,7 @@ pub(super) fn inverted(
         return Err(Error::Internal(format!("`{by}` is not invertible in `{field}`")));
     };
     let capped = cap.map(|(cap, of)| {
-        let lit = Literal::usize_unsuffixed(cap);
+        let lit = int(cap);
         quote! { #root::EncodeError::cap(#of, __source, #lit)?; }
     });
     let solved = solve(by, &inv, quote!(__source), field, root)?;
@@ -147,7 +153,7 @@ impl Walk<'_> {
     /// `cap` is the collection's, which a stamped length must not pass.
     pub(super) fn stamp_or_agree(
         &self,
-        own: Own,
+        own: Own<'_>,
         coll: &str,
         (of, record): (SlotOf, bool),
         by: &Expr,
@@ -280,7 +286,7 @@ pub(super) fn stamp_slot(
              {article} {what} field must be a fixed-width integer in a block"
         )));
     };
-    Ok(fill_reserved(owner, slot, field, value, root))
+    Ok(fill_reserved(slot, field, value, root))
 }
 
 /// The number a reserved field holds until it is stamped: zero, or the nearest end of its
@@ -291,7 +297,7 @@ pub(super) fn placeholder(range: Option<crate::Range>) -> TokenStream {
         Some(crate::Range { hi: Some(hi), .. }) if hi < 0 => hi,
         _ => 0,
     };
-    let held = Literal::i64_unsuffixed(held);
+    let held = int(held);
     quote!(#held)
 }
 
@@ -301,21 +307,21 @@ fn in_range(field: &str, r: crate::Range, value: &TokenStream, root: &Root) -> T
     if r.lo.is_none() && r.hi.is_none() {
         return quote!();
     }
-    let lo = Literal::i64_suffixed(r.lo.unwrap_or(i64::MIN));
-    let hi = Literal::i64_suffixed(r.hi.unwrap_or(i64::MAX));
+    let lo = int_as(r.lo.unwrap_or(i64::MIN), "i64");
+    let hi = int_as(r.hi.unwrap_or(i64::MAX), "i64");
     quote! { #root::EncodeError::range(#field, #value, #lo, #hi)?; }
 }
 
 /// Overwrite a slot's placeholder with `value`, refusing a number the field is too narrow for.
 pub(super) fn fill_reserved(
-    owner: &str,
     slot: &Slot,
     field: &str,
     value: &TokenStream,
     root: &Root,
 ) -> TokenStream {
     let Slot { mark, width_bytes, write, .. } = slot;
-    let width = Literal::usize_unsuffixed(*width_bytes);
+    let width = int(*width_bytes);
+    let at = quote!(#root::Mark::<#width>::at(#mark));
     let fill = match write {
         SlotWrite::Scalar { ty, range } => {
             let fits = fits(Target::Field(ty, 0), &quote!(__len), field, root);
@@ -323,32 +329,39 @@ pub(super) fn fill_reserved(
             quote! {
                 #fits
                 #ranged
-                let __pos = <#ty as #root::WireInt>::from_i64(__len);
-                out.written_mut()[#mark..#mark + #width]
-                    .copy_from_slice(&<__O as #root::__private::ByteOrder>::write(__pos));
+                out.fill(
+                    #at,
+                    <__O as #root::__private::ByteOrder>::write(
+                        <#ty as #root::WireInt>::from_i64(__len),
+                    ),
+                )?;
             }
         }
-        SlotWrite::Nested { value: held, ty, outer, name } => {
-            let (get, get_mut) = nested_accessors(owner, outer, name);
-            let into = Target::Nested { get: quote!(#get(&#held)), child: ty, name };
+        SlotWrite::Nested { value: held, ty, name } => {
+            let id = ident(name);
+            let into = Target::Nested { get: quote!(&#held.#id), child: ty, name };
             let fits = fits(into, &quote!(__len), field, root);
             // Stamp the child the block wrote, not a copy of it: a second stamp into the same
             // child re-encodes it with the first one's number still in place.
             quote! {
                 #fits
-                *#get_mut(&mut #held) = #root::WireInt::from_i64(__len);
+                #held.#id = #root::WireInt::from_i64(__len);
                 <#ty as #root::Layout>::encode_into(
                     &#held,
-                    &mut #root::Fixed::new(&mut out.written_mut()[#mark..#mark + #width]),
+                    &mut #root::Fixed::new(out.slot(#at)?),
                 )?;
             }
         }
-        SlotWrite::Check { sub, field: inner, ty } => {
+        SlotWrite::Check { sub, ty } => {
             let fits = fits(Target::Field(ty, 0), &quote!(__len), field, root);
+            let bytes = crate::walk::block_encode(
+                root,
+                sub,
+                &[quote!(<#ty as #root::WireInt>::from_i64(__len))],
+            );
             quote! {
                 #fits
-                let __ck = #sub { #inner: <#ty as #root::WireInt>::from_i64(__len) };
-                out.written_mut()[#mark..#mark + #width].copy_from_slice(&__ck.encode_in::<__O>()?);
+                out.fill(#at, #bytes)?;
             }
         }
     };
@@ -365,15 +378,13 @@ pub(super) enum SlotWrite {
     /// A whole scalar field of a block, and the `#[range]` its number must fall in.
     Scalar { ty: TokenStream, range: Option<crate::Range> },
     /// A checksum field: its one-field layout, rebuilt with the checksum and re-encoded.
-    Check { sub: Ident, field: Ident, ty: TokenStream },
+    Check { sub: Ident, ty: TokenStream },
     /// A field inside a nested layout: the child, rebuilt with the number and re-encoded.
     Nested {
         /// The local holding the child the block wrote, with its other derived fields already set.
         /// Each stamp updates it in place, so stamps into one child accumulate.
         value: Ident,
         ty: TokenStream,
-        /// The block field holding the child, as named in the [`nested_probe`] accessors.
-        outer: String,
         name: String,
     },
 }
@@ -389,14 +400,11 @@ pub(super) fn nested_in_blocks<'a>(segments: &'a [Segment], name: &str) -> Optio
     })
 }
 
-/// Assert that `outer.inner` is a field of nested layout `ty`, and emit accessors for it.
-///
-/// All reads and writes go through the accessors, so a field type that is not a `WireInt` fails
-/// once, at the attribute.
+/// Require `inner` to be a field of the nested layout `ty`, and an integer where an expression
+/// reads it as a number.
 pub(super) fn nested_probe(
     owner: &str,
     ty: &str,
-    outer: &str,
     inner: &str,
     number: bool,
     root: &Root,
@@ -405,48 +413,19 @@ pub(super) fn nested_probe(
         Error::Refused(format!("{owner}: nested layout `{ty}` is not a valid type path"))
     })?;
     let id = ident(inner);
-    let (get, get_mut) = nested_accessors(owner, outer, inner);
-    let missing = format!(
-        "`{owner}`: `{outer}.{inner}` names no field of nested layout `{ty}`. Check the spelling"
-    );
-    let number = if !number {
-        quote!()
-    } else {
-        quote! {
-            #[allow(non_snake_case, dead_code, clippy::explicit_auto_deref)]
-            fn #get(__nested: &#p) -> &impl #root::WireInt {
-                &(*__nested).#id
-            }
-            #[allow(non_snake_case, dead_code, clippy::explicit_auto_deref)]
-            fn #get_mut(__nested: &mut #p) -> &mut impl #root::WireInt {
-                &mut (*__nested).#id
-            }
-        }
-    };
+    let must = if number { quote!(wire_int_at) } else { quote!(field_at) };
     Ok(quote! {
-        const _: () = ::core::assert!(
-            #root::table::field_width(<#p as #root::Layout>::FIELDS, #inner) != 0,
-            #missing
-        );
-        #number
+        const _: fn(&#p) = |__nested| #root::__private::must::#must(&__nested.#id);
     })
-}
-
-/// The read and write accessors [`nested_probe`] emits for `outer.inner` of `owner`.
-pub(super) fn nested_accessors(owner: &str, outer: &str, inner: &str) -> (Ident, Ident) {
-    (
-        format_ident!("__layline_{}_{}_{}", owner, outer, inner),
-        format_ident!("__layline_{}_{}_{}_mut", owner, outer, inner),
-    )
 }
 
 /// The field a number is written into.
 pub(super) enum Target<'a> {
     /// A `ty` field this many bits wide. 0 means the whole type.
     Field(&'a TokenStream, u64),
-    /// A field of a nested layout. Only the [`nested_probe`] accessor knows its type.
+    /// A field of a nested layout, whose type only the compiler knows.
     Nested {
-        /// The accessor's read of the field.
+        /// A reference to the field.
         get: TokenStream,
         /// The nested layout's type.
         child: &'a TokenStream,
@@ -459,7 +438,7 @@ pub(super) enum Target<'a> {
 pub(super) fn fits(into: Target<'_>, value: &TokenStream, field: &str, root: &Root) -> TokenStream {
     match into {
         Target::Field(ty, width) => {
-            let width = Literal::u32_unsuffixed(width as u32);
+            let width = int(width as u32);
             quote! {
                 #root::EncodeError::fit::<#ty>(#field, #value, #width)?;
             }

@@ -1,23 +1,11 @@
 //! A `layline-codegen` enum as a switch's selector: the emitted source compiles and selects.
-//! `support/emitted_kind.rs` is the generator's output, and a test keeps it current.
+//! `layline-lint-corpus` generates the source when it builds.
 
 #![cfg(feature = "derive")]
 
 use layline::{Message, ParseError};
-use layline_codegen::emit::{Module, generate};
-use layline_codegen::{EnumDef, Item, Scalar, Variant};
 
-include!("support/emitted_kind.rs");
-
-const EMITTED: &str = "support/emitted_kind.rs";
-
-/// The enum `support/emitted_kind.rs` holds.
-fn kind() -> Module {
-    Module::new(vec![Item::Enum(
-        EnumDef::new("Kind", Scalar::U(8), vec![Variant::new(1, "Ping"), Variant::new(2, "Pong")])
-            .with_other("Unknown"),
-    )])
-}
+use layline_lint_corpus::kind::*;
 
 #[derive(Debug, Clone, PartialEq, Message)]
 #[message(closed)]
@@ -34,17 +22,6 @@ struct Frame {
     kind: Kind,
     #[switch(kind)]
     body: Body,
-}
-
-#[test]
-fn the_committed_source_is_what_the_generator_emits() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(EMITTED);
-    let source = generate(&kind()).expect("the enum emits").source;
-    if std::env::var_os("LAYLINE_BLESS").is_some() {
-        std::fs::write(&path, &source).expect("write the emitted source");
-    }
-    let committed = std::fs::read_to_string(&path).expect("read the emitted source");
-    assert_eq!(committed, source, "stale: rerun with LAYLINE_BLESS=1");
 }
 
 #[test]

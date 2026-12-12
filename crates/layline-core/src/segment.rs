@@ -427,40 +427,22 @@ pub trait Message: Sized {
     /// A short body, a malformed count, a wrong checksum, a missing magic, or nesting past
     /// [`MAX_DEPTH`](Self::MAX_DEPTH).
     fn decode_with(bytes: &[u8], ctx: Self::Ctx) -> Result<(Self, usize), crate::ParseError> {
-        Self::decode_with_nested(bytes, 0, ctx)
+        let mut reader = crate::Reader::new(bytes);
+        let value = Self::decode_from(&mut reader, 0, ctx)?;
+        Ok((value, reader.high()))
     }
 
-    /// [`decode_with`](Self::decode_with) at nesting depth `depth`.
+    /// Decode from `reader`, which starts at this message's first byte, at nesting depth `depth`.
+    /// The bytes the message takes are those up to [`Reader::high`](crate::Reader::high).
     ///
     /// # Errors
     ///
     /// As [`decode_with`](Self::decode_with), plus [`TooDeep`](crate::ParseError::TooDeep).
-    #[doc(hidden)]
-    fn decode_with_nested(
-        bytes: &[u8],
+    fn decode_from(
+        reader: &mut crate::Reader<'_>,
         depth: u32,
         ctx: Self::Ctx,
-    ) -> Result<(Self, usize), crate::ParseError>;
-
-    /// [`decode_with_nested`](Self::decode_with_nested) for bytes that start `origin` bytes into the
-    /// stream decode reads, so that a seek counted from the stream's start finds its place. The
-    /// stream is the bytes the outermost decode was given, or the nearest window a holder sizes.
-    ///
-    /// A type that reads nothing from the stream, or holds nothing that might, keeps this default.
-    ///
-    /// # Errors
-    ///
-    /// As [`decode_with`](Self::decode_with).
-    #[doc(hidden)]
-    fn decode_in_stream(
-        bytes: &[u8],
-        depth: u32,
-        origin: usize,
-        ctx: Self::Ctx,
-    ) -> Result<(Self, usize), crate::ParseError> {
-        let _ = origin;
-        Self::decode_with_nested(bytes, depth, ctx)
-    }
+    ) -> Result<Self, crate::ParseError>;
 
     /// Whether encode can refuse a value, as it can when the type declares something a value
     /// can violate or holds a type that does. The inherent encode a derive writes returns a
@@ -486,9 +468,8 @@ pub trait Message: Sized {
     ) -> Result<(), crate::EncodeError>;
 
     /// [`encode_into_with`](Self::encode_into_with) inside a stream that began at `out.len() ==
-    /// stream`, so that a record placed from the stream's start states its place. As
-    /// [`decode_in_stream`](Self::decode_in_stream), a type that places nothing from the stream,
-    /// or holds nothing that might, keeps this default.
+    /// stream`, so that a record placed from the stream's start states its place. A type that
+    /// places nothing from the stream, or holds nothing that might, keeps this default.
     ///
     /// # Errors
     ///
@@ -660,7 +641,9 @@ pub trait Choice: Sized {
         bytes: &[u8],
         ctx: Self::Ctx,
     ) -> Result<(Self, usize), crate::ParseError> {
-        Self::decode_with_nested(discriminant, bytes, 0, ctx)
+        let mut reader = crate::Reader::new(bytes);
+        let value = Self::decode_from(discriminant, &mut reader, 0, ctx)?;
+        Ok((value, reader.high()))
     }
 
     /// [`decode_with`](Self::decode_with) for a catalogue with no parameters.
@@ -675,36 +658,18 @@ pub trait Choice: Sized {
         Self::decode_with(discriminant, bytes, ())
     }
 
-    /// [`decode_with`](Self::decode_with) at nesting depth `depth`.
+    /// Decode the arm `discriminant` selects from `reader`, which starts at the arm's first
+    /// byte, at nesting depth `depth`, as [`Message::decode_from`].
     ///
     /// # Errors
     ///
     /// As [`decode_with`](Self::decode_with).
-    #[doc(hidden)]
-    fn decode_with_nested(
+    fn decode_from(
         discriminant: i64,
-        bytes: &[u8],
+        reader: &mut crate::Reader<'_>,
         depth: u32,
         ctx: Self::Ctx,
-    ) -> Result<(Self, usize), crate::ParseError>;
-
-    /// [`decode_with_nested`](Self::decode_with_nested) for bytes `origin` bytes into the stream, as
-    /// [`Message::decode_in_stream`].
-    ///
-    /// # Errors
-    ///
-    /// As [`decode_with`](Self::decode_with).
-    #[doc(hidden)]
-    fn decode_in_stream(
-        discriminant: i64,
-        bytes: &[u8],
-        depth: u32,
-        origin: usize,
-        ctx: Self::Ctx,
-    ) -> Result<(Self, usize), crate::ParseError> {
-        let _ = origin;
-        Self::decode_with_nested(discriminant, bytes, depth, ctx)
-    }
+    ) -> Result<Self, crate::ParseError>;
 
     /// This arm's discriminant, or `None` for the `#[other]` arm. Encode writes it into the parent.
     #[doc(hidden)]

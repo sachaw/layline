@@ -3,8 +3,7 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/checksum.rs"]
-mod checksum;
+use layline_test_support::checksum;
 
 use checksum::RotateAddSum;
 use layline::checksum::{Crc, Sum16Neg};

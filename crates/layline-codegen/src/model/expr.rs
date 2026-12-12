@@ -342,20 +342,18 @@ impl Expr {
         }
     }
 
-    /// How encode works this expression back to the one field it reads, so that encode can write
-    /// that field: `None` unless it is invertible in exactly one field.
+    /// The one field encode can work this expression back to, so that encode can write that
+    /// field: `None` unless the expression is invertible in exactly one field.
     ///
     /// `is_field` tells a field from a parameter. A parameter is stated by the holder, so it is
-    /// part of the expression's constant side. The steps take the expression's value to the
-    /// field's, outermost first: `n * 4 + 1` is `- 1`, then `/ 4` exactly.
+    /// part of the expression's constant side.
     ///
     /// `if c { a } else { b }` is invertible where `a` and `b` both are, in the same field, and
     /// `c` does not read it: encode tests `c`, then works back through the branch it takes.
     ///
     /// Encode works back through integer arithmetic only: an expression with a real in it, a
     /// literal or an `as`, is checked instead.
-    #[cfg_attr(not(feature = "walk"), allow(dead_code))]
-    pub(crate) fn inverse(&self, is_field: &dyn Fn(&str) -> bool) -> Option<Inverse<'_>> {
+    pub(crate) fn solves(&self, is_field: &dyn Fn(&str) -> bool) -> Option<&str> {
         let mut real = false;
         self.visit(&mut |e| real |= matches!(e, Expr::Real(_) | Expr::Cast(..)));
         if real {
@@ -363,26 +361,34 @@ impl Expr {
         }
         let fields: Vec<&str> = self.names().into_iter().filter(|n| is_field(n)).collect();
         let [field] = fields[..] else { return None };
+        self.undo::<()>(field).map(|_| field)
+    }
+
+    /// [`solves`](Self::solves), with the steps that take the expression's value to the
+    /// field's, outermost first: `n * 4 + 1` is `- 1`, then `/ 4` exactly.
+    #[cfg(feature = "walk")]
+    pub(crate) fn inverse(&self, is_field: &dyn Fn(&str) -> bool) -> Option<Inverse<'_>> {
+        let field = self.solves(is_field)?;
         Some(Inverse { field, steps: self.undo(field)? })
     }
 
     /// The steps from this expression's value back to `field`'s, outermost first.
-    fn undo<'a>(&'a self, field: &str) -> Option<Vec<Undo<'a>>> {
+    fn undo<'a, S: Step<'a>>(&'a self, field: &str) -> Option<Vec<S>> {
         let mut steps = Vec::new();
         let mut e = self;
         loop {
             match e {
                 Expr::Name(n) if n == field => return Some(steps),
                 Expr::Neg(x) => {
-                    steps.push(Undo::Neg);
+                    steps.push(S::neg());
                     e = x;
                 }
                 Expr::If(c, a, b) if !c.reads(field) => {
-                    steps.push(Undo::Pick(c, a.undo(field)?, b.undo(field)?));
+                    steps.push(S::pick(c, a.undo(field)?, b.undo(field)?));
                     return Some(steps);
                 }
                 Expr::Binary(Op::Mul, a, b) if a == b => {
-                    steps.push(Undo::Root);
+                    steps.push(S::root());
                     e = a;
                 }
                 Expr::Binary(op, a, b) => {
@@ -393,13 +399,13 @@ impl Expr {
                     };
                     let left = core::ptr::eq(at, &**a);
                     steps.push(match (op, left) {
-                        (Op::Add, _) => Undo::Sub(other),
-                        (Op::Sub, true) => Undo::Add(other),
-                        (Op::Sub, false) => Undo::SubFrom(other),
-                        (Op::Mul, _) => Undo::Exactly(other),
-                        (Op::Div, true) => Undo::Times(other),
-                        (Op::Shl, true) => Undo::Unshift(other),
-                        (Op::Shr, true) => Undo::Shift(other),
+                        (Op::Add, _) => S::sub(other),
+                        (Op::Sub, true) => S::add(other),
+                        (Op::Sub, false) => S::sub_from(other),
+                        (Op::Mul, _) => S::exactly(other),
+                        (Op::Div, true) => S::times(other),
+                        (Op::Shl, true) => S::unshift(other),
+                        (Op::Shr, true) => S::shift(other),
                         _ => return None,
                     });
                     e = at;
@@ -468,9 +474,80 @@ impl core::ops::Neg for Expr {
     }
 }
 
+/// One step of working an expression back, as whoever asks for the steps takes it. Validation
+/// asks only whether every step exists, and takes none of them.
+pub(crate) trait Step<'a>: Sized {
+    fn sub(k: &'a Expr) -> Self;
+    fn add(k: &'a Expr) -> Self;
+    fn sub_from(k: &'a Expr) -> Self;
+    fn exactly(k: &'a Expr) -> Self;
+    fn times(k: &'a Expr) -> Self;
+    fn unshift(k: &'a Expr) -> Self;
+    fn shift(k: &'a Expr) -> Self;
+    fn neg() -> Self;
+    fn root() -> Self;
+    fn pick(c: &'a Expr, then: Vec<Self>, otherwise: Vec<Self>) -> Self;
+}
+
+impl<'a> Step<'a> for () {
+    fn sub(_: &'a Expr) {}
+    fn add(_: &'a Expr) {}
+    fn sub_from(_: &'a Expr) {}
+    fn exactly(_: &'a Expr) {}
+    fn times(_: &'a Expr) {}
+    fn unshift(_: &'a Expr) {}
+    fn shift(_: &'a Expr) {}
+    fn neg() {}
+    fn root() {}
+    fn pick(_: &'a Expr, _: Vec<Self>, _: Vec<Self>) {}
+}
+
+#[cfg(feature = "walk")]
+impl<'a> Step<'a> for Undo<'a> {
+    fn sub(k: &'a Expr) -> Self {
+        Undo::Sub(k)
+    }
+
+    fn add(k: &'a Expr) -> Self {
+        Undo::Add(k)
+    }
+
+    fn sub_from(k: &'a Expr) -> Self {
+        Undo::SubFrom(k)
+    }
+
+    fn exactly(k: &'a Expr) -> Self {
+        Undo::Exactly(k)
+    }
+
+    fn times(k: &'a Expr) -> Self {
+        Undo::Times(k)
+    }
+
+    fn unshift(k: &'a Expr) -> Self {
+        Undo::Unshift(k)
+    }
+
+    fn shift(k: &'a Expr) -> Self {
+        Undo::Shift(k)
+    }
+
+    fn neg() -> Self {
+        Undo::Neg
+    }
+
+    fn root() -> Self {
+        Undo::Root
+    }
+
+    fn pick(c: &'a Expr, then: Vec<Self>, otherwise: Vec<Self>) -> Self {
+        Undo::Pick(c, then, otherwise)
+    }
+}
+
 /// One step of working an expression's value back to its field's: see [`Expr::inverse`].
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) enum Undo<'a> {
     /// `t - k`, undoing `+ k`.
     Sub(&'a Expr),
@@ -496,7 +573,7 @@ pub(crate) enum Undo<'a> {
 
 /// The field an invertible expression reads, and how to work back to it.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) struct Inverse<'a> {
     pub(crate) field: &'a str,
     pub(crate) steps: Vec<Undo<'a>>,
@@ -1009,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "walk")]
     fn one_field_works_back() {
         let field = |n: &str| n != "p";
         let steps = |s: &str| {
@@ -1059,6 +1137,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "walk")]
     fn a_conditional_works_back_through_the_branch_it_takes() {
         let field = |n: &str| n != "p";
         let e = p("if p { n * 2 } else { n } + 1");
@@ -1123,7 +1202,7 @@ mod tests {
             assert_eq!(e.to_string(), s);
             assert_eq!(p(&format!("{e:#}")), e, "{e:#}");
         }
-        assert!(p("x as i64 + 1").inverse(&|_| true).is_none(), "a cast does not work back");
+        assert!(p("x as i64 + 1").solves(&|_| true).is_none(), "a cast does not work back");
         assert_eq!(p("1.5").fold(), None);
         assert!(Expr::parse("x as u8").is_err());
         assert!(Expr::parse("x as").is_err());

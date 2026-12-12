@@ -9,58 +9,30 @@ use super::patch::{Target, fits};
 use super::table::{row_tokens, span_of_kind};
 use super::{Check, MessageParts};
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
-use crate::walk::{emit_message_field, kind_ty, path, row, scalar_ty};
+use crate::walk::tokens::{ident, int};
+use crate::walk::{emit_message_field, kind_ty, path, row};
 use crate::{BitOrder, Error, Field, Kind, MessageDef, Presence, Root, Scalar, Segment};
 
 /// A value in encode: by reference and by value.
 type Held<'a> = (&'a TokenStream, &'a TokenStream);
 
-/// Convert the cursor's `u64` to one field's type.
-fn bit_decode(kind: &Kind, raw: &TokenStream, root: &Root) -> TokenStream {
-    let Prelude { i64, .. } = root.prelude();
+/// Convert the cursor's `u64`, `bits` wide, to one field's type.
+fn bit_decode(kind: &Kind, raw: &TokenStream, bits: &Literal, root: &Root) -> TokenStream {
+    let ty = kind_ty(kind, root);
     match kind {
-        Kind::Scalar(Scalar::U(64)) => quote!(#raw),
-        Kind::Scalar(s @ Scalar::U(_)) => {
-            let ty = scalar_ty(*s);
-            quote!(#raw as #ty)
+        Kind::Scalar(Scalar::U(_) | Scalar::I(_) | Scalar::F32 | Scalar::F64) => {
+            quote!(<#ty as #root::__private::value::Raw>::from_raw(#raw, #bits))
         }
-        Kind::Scalar(s @ Scalar::I(n)) => {
-            let ty = scalar_ty(*s);
-            let wide = if *n == 64 {
-                quote!((#raw as #i64))
-            } else {
-                let shift = Literal::u64_unsuffixed(64 - *n);
-                quote!((((#raw << #shift) as #i64) >> #shift))
-            };
-            if *n == 64 { wide } else { quote!(#wide as #ty) }
-        }
-        Kind::Scalar(Scalar::F32) => {
-            let f32 = root.prelude().primitive("f32");
-            let u32 = root.prelude().primitive("u32");
-            quote!(<#f32>::from_bits(#raw as #u32))
-        }
-        Kind::Scalar(Scalar::F64) => {
-            let f64 = root.prelude().primitive("f64");
-            quote!(<#f64>::from_bits(#raw))
-        }
-        other => {
-            let ty = kind_ty(other, root);
-            quote!(<#ty as #root::FieldCodec>::from_raw(#raw))
-        }
+        _ => quote!(<#ty as #root::FieldCodec>::from_raw(#raw)),
     }
 }
 
 /// Convert one field to the `u64` the cursor writes.
 fn bit_encode(kind: &Kind, (by_ref, by_value): Held<'_>, root: &Root) -> TokenStream {
-    let Prelude { i64, u64, .. } = root.prelude();
     match kind {
-        Kind::Scalar(Scalar::U(64)) => quote!(#by_value),
-        Kind::Scalar(Scalar::U(_)) => quote!(#by_value as #u64),
-        Kind::Scalar(Scalar::I(64)) => quote!(#by_value as #u64),
-        Kind::Scalar(Scalar::I(_)) => quote!((#by_value as #i64) as #u64),
-        Kind::Scalar(Scalar::F32) => quote!(#by_value.to_bits() as #u64),
-        Kind::Scalar(Scalar::F64) => quote!(#by_value.to_bits()),
+        Kind::Scalar(Scalar::U(_) | Scalar::I(_) | Scalar::F32 | Scalar::F64) => {
+            quote!(#root::__private::value::Raw::raw(#by_value))
+        }
         other => {
             let ty = kind_ty(other, root);
             quote!(<#ty as #root::FieldCodec>::to_raw(#by_ref))
@@ -74,7 +46,7 @@ fn bit_codec_check(owner: &str, f: &Field, root: &Root) -> Option<Check> {
         return None;
     };
     let path = path(ty);
-    let bits = Literal::u64_unsuffixed(*bits);
+    let bits = int(*bits);
     let msg = format!(
         "{owner}: the width of field `{}` differs from `<{ty} as FieldCodec>::BITS`. \
          Declare the codec's width",
@@ -83,10 +55,7 @@ fn bit_codec_check(owner: &str, f: &Field, root: &Root) -> Option<Check> {
     Some(Check {
         field: f.name.clone(),
         tokens: quote! {
-            const _: () = ::core::assert!(
-                <#path as #root::FieldCodec>::BITS as ::core::primitive::u64 == #bits,
-                #msg
-            );
+            const _: () = ::core::assert!(<#path as #root::FieldCodec>::BITS == #bits, #msg);
         },
     })
 }
@@ -99,7 +68,7 @@ pub(super) fn bits_parts(
     derives: &[crate::Derive],
     root: &Root,
 ) -> Result<(MessageParts, Vec<row::SegmentDef>), Error> {
-    let Prelude { ok, some, none, result, u8, u32, usize, bool, .. } = root.prelude();
+    let Prelude { ok, some, none, result, u32, bool, .. } = root.prelude();
     let name = ident(&m.name);
     let msb = matches!(m.bits, Some(BitOrder::Msb));
 
@@ -129,7 +98,7 @@ pub(super) fn bits_parts(
         let field = (f.name.as_str(), &f.kind);
         let by_ref = Own::Struct.by_ref(&f.name);
         let write_held = bit_write(field, (&by_ref, &Own::Struct.get(&f.name)), msb, root);
-        let write_inner = bit_write(field, (&quote!(__v), &quote!((*__v))), msb, root);
+        let write_inner = bit_write(field, (&quote!(__v), &quote!(*__v)), msb, root);
 
         let start = match presence {
             // The presence bit is at `at`, so the field it gates begins one bit later.
@@ -157,23 +126,27 @@ pub(super) fn bits_parts(
                 writes.extend(write_held);
             }
             BitPresence::Present => {
+                let present = lifted(quote!(__bits.bit()));
                 parse.extend(quote! {
-                    let #ident = if __bits.bit()? { #some(#read) } else { #none };
+                    let #ident = if #present { #some(#read) } else { #none };
                 });
                 writes.extend(quote! {
-                    match #by_ref {
-                        #some(__v) => {
-                            __bits.bit(true)?;
-                            #write_inner
-                        }
-                        #none => __bits.bit(false)?,
+                    if let #some(__v) = #by_ref {
+                        __bits.bit(true)?;
+                        #write_inner
+                    } else {
+                        __bits.bit(false)?;
                     }
                 });
             }
             BitPresence::Mask { field, mask, set } => {
-                let test = bit_flag_test(&declared, field, *mask, *set, root);
+                let (test, present) = bit_flag_test(&declared, field, *mask, *set, root);
+                let (then, otherwise) = match present {
+                    true => (quote!(#some(#read)), quote!(#none)),
+                    false => (quote!(#none), quote!(#some(#read))),
+                };
                 parse.extend(quote! {
-                    let #ident = if #test { #some(#read) } else { #none };
+                    let #ident = if #test { #then } else { #otherwise };
                 });
                 writes.extend(quote! {
                     if let #some(__v) = #by_ref {
@@ -212,14 +185,14 @@ pub(super) fn bits_parts(
             .find(|f| f.name == *flag)
             .expect("`validate` resolves every flag to an earlier field");
         let pos = bit_pos_ident(flag);
-        let w = Literal::u64_unsuffixed(f.kind.width());
+        let w = int(f.kind.width());
         let held = bit_encode(&f.kind, (&Own::Struct.by_ref(flag), &Own::Struct.get(flag)), root);
-        let all = Literal::u64_unsuffixed(governed.iter().fold(0u64, |all, (mask, ..)| all | mask));
+        let all = int(governed.iter().fold(0u64, |all, (mask, ..)| all | mask));
         let set = governed.iter().map(|(mask, of, set)| {
             let opt = Own::Struct.get(of);
-            let mask = Literal::u64_unsuffixed(*mask);
+            let mask = int(*mask);
             let marked = if *set { quote!(#opt.is_some()) } else { quote!(#opt.is_none()) };
-            quote!(| (if #marked { #mask } else { 0 }))
+            quote!(| #root::__private::value::when(#marked, #mask))
         });
         writes.extend(quote! {
             __bits.patch(#pos, #w, (#held & !#all) #(#set)*);
@@ -260,15 +233,16 @@ pub(super) fn bits_parts(
 
             #max_depth
 
-            fn decode_with_nested(
-                body: &[#u8],
+            fn decode_from(
+                __r: &mut #root::Reader<'_>,
                 __depth: #u32,
                 __ctx: (),
-            ) -> #result<(Self, #usize), #root::ParseError> {
+            ) -> #result<Self, #root::ParseError> {
                 #too_deep
-                let mut __bits = #root::BitReader::<#msb>::new(body);
+                let mut __bits = #root::BitReader::<#msb>::new(__r.rest());
                 #parse
-                #ok((Self { #build }, __bits.bytes_consumed()))
+                __r.skip(__bits.bytes_consumed())?;
+                #ok(Self { #build })
             }
 
             fn encode_into_with<__B: #root::Buffer>(
@@ -368,14 +342,15 @@ fn bit_pos_ident(flag: &str) -> Ident {
     format_ident!("__flag_{}", flag)
 }
 
-/// The presence test for a `#[when]` field, over its flag's decoded local.
+/// The presence test for a `#[when]` field, over its flag's decoded local: a condition, and
+/// whether the field is present when it holds.
 fn bit_flag_test(
     declared: &[(Field, BitPresence)],
     flag: &str,
     mask: u64,
     set: bool,
     root: &Root,
-) -> TokenStream {
+) -> (TokenStream, bool) {
     let ident = ident(flag);
     let kind = declared
         .iter()
@@ -383,11 +358,16 @@ fn bit_flag_test(
         .map(|(f, _)| &f.kind)
         .expect("`validate` resolves every flag to an earlier field");
     if matches!(kind, Kind::Scalar(Scalar::Bool)) && mask == 1 {
-        return if set { quote!(#ident) } else { quote!(!#ident) };
+        return (quote!(#ident), set);
     }
     let raw = bit_encode(kind, (&quote!(&#ident), &quote!(#ident)), root);
-    let mask = Literal::u64_unsuffixed(mask);
-    if set { quote!((#raw & #mask) != 0) } else { quote!((#raw & #mask) == 0) }
+    let mask = int(mask);
+    (quote!(#raw & #mask == 0), !set)
+}
+
+/// A cursor read's error, as the message's reader reports it.
+fn lifted(read: TokenStream) -> TokenStream {
+    quote!(#read.map_err(|__error| __r.lift(__error))?)
 }
 
 /// Read one field from the cursor, as an expression.
@@ -396,57 +376,61 @@ fn bit_read(name: &str, kind: &Kind, msb: bool, root: &Root) -> TokenStream {
     match kind {
         Kind::Var { ty } => {
             let p = path(ty);
+            let decode = lifted(quote!(<#p as #root::BitCodec<#msb>>::decode(__r.rest(), __at)));
+            let skip = lifted(quote!(__bits.skip(__used)));
             quote! {
                 {
                     let __at = #root::BitReader::position(&__bits);
-                    let (__v, __used) = <#p as #root::BitCodec<#msb>>::decode(body, __at)?;
+                    let (__v, __used) = #decode;
                     if __used == 0 {
-                        return #err(#root::ParseError::Malformed { field: #name, at: __at / 8 });
+                        return #err(__r.lift(#root::ParseError::Malformed {
+                            field: #name,
+                            at: __bits.byte(),
+                        }));
                     }
-                    __bits.skip(__used)?;
+                    #skip;
                     __v
                 }
             }
         }
         other => {
-            let w = Literal::u64_unsuffixed(other.width());
-            let value = bit_decode(other, &quote!(__raw), root);
-            quote! {
-                {
-                    let __raw = __bits.read(#w)?;
-                    #value
-                }
-            }
+            let w = int(other.width());
+            bit_decode(other, &lifted(quote!(__bits.read(#w))), &w, root)
         }
     }
 }
 
 /// Write one field to the cursor, refusing a value that does not fit its width.
 fn bit_write((name, kind): (&str, &Kind), held: Held<'_>, msb: bool, root: &Root) -> TokenStream {
-    let (by_ref, by_value) = held;
+    let (by_ref, _) = held;
     if let Kind::Var { .. } = kind {
         return quote! {
             #root::BitCodec::<#msb>::encode(#by_ref, &mut __bits)
-                .map_err(|__e| __e.named(#name))?;
+                .map_err(|__error| __error.named(#name))?;
         };
     }
     let bits = kind.width();
-    let w = Literal::u64_unsuffixed(bits);
+    let w = int(bits);
     let raw = match kind {
         // A codec's own `try_raw` refuses a value its bits cannot hold.
         Kind::Codec { .. } => {
             let ty = kind_ty(kind, root);
             quote! {
                 <#ty as #root::FieldCodec>::try_raw(#by_ref)
-                    .map_err(|__e| __e.named(#name))?
+                    .map_err(|__error| __error.named(#name))?
             }
         }
         _ => bit_encode(kind, held, root),
     };
     let fits = match kind {
         Kind::Scalar(Scalar::U(n) | Scalar::I(n)) if *n < 64 => {
-            let (ty, i64) = (kind_ty(kind, root), root.prelude().i64);
-            Some(fits(Target::Field(&ty, bits), &quote!(#by_value as #i64), name, root))
+            let ty = kind_ty(kind, root);
+            Some(fits(
+                Target::Field(&ty, bits),
+                &quote!(#root::WireInt::to_i64(#by_ref)),
+                name,
+                root,
+            ))
         }
         _ => None,
     };

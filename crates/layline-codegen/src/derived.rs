@@ -8,7 +8,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::{Ty, split_ref};
+#[cfg(feature = "walk")]
+use crate::model::Ty;
+use crate::model::split_ref;
 use crate::{Absence, Count, Coverage, Discriminant, Expr, Kind, Len, Presence, Segment};
 
 /// A wire field that encode computes from the value.
@@ -113,7 +115,7 @@ pub(crate) enum Derived {
     },
 }
 
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 impl Derived {
     /// The expression encode works back from, if the derivation has one.
     pub(crate) fn by(&self) -> Option<&Expr> {
@@ -142,7 +144,7 @@ impl Derived {
 }
 
 /// What a reserved field holds.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotOf {
     /// The segment's byte position.
@@ -175,8 +177,8 @@ pub(crate) fn derivations(segments: &[Segment]) -> Vec<(String, Derived)> {
     let mut out: Vec<(String, Derived)> = Vec::new();
     let derive =
         |out: &mut Vec<(String, Derived)>, by: &Expr, d: &dyn Fn(&str, Expr) -> Derived| {
-            if let Some(inv) = by.inverse(&is_field) {
-                out.push((String::from(inv.field), d(inv.field, by.clone())));
+            if let Some(field) = by.solves(&is_field) {
+                out.push((String::from(field), d(field, by.clone())));
             }
         };
     for seg in segments {
@@ -313,7 +315,7 @@ pub(crate) fn derivations(segments: &[Segment]) -> Vec<(String, Derived)> {
 
 /// The first derivation of each field, in declaration order, which encode writes the field from.
 /// Encode checks every later one against it.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) fn writers(derived: Vec<(String, Derived)>) -> Vec<(String, Derived)> {
     let mut out: Vec<(String, Derived)> = Vec::new();
     for (field, d) in derived {
@@ -341,7 +343,7 @@ fn tested(seg: &Segment) -> Option<(&Expr, &str)> {
 /// writing it. Midas BLUE sizes the gap after its header from its data's and extended header's
 /// offsets, before either section. A `Stated<T>` holds no value until encode writes one, so its
 /// derivation stays, and the read is refused when the type is built.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) fn callers(
     segments: &[Segment],
     derived: Vec<(String, Derived)>,
@@ -377,7 +379,7 @@ pub(crate) fn callers(
 }
 
 /// Reserved fields filled in after a later segment, as `(field, segment)`.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) fn back_patched(segments: &[Segment]) -> Vec<(String, String)> {
     writers(callers(segments, derivations(segments)))
         .into_iter()
@@ -387,7 +389,7 @@ pub(crate) fn back_patched(segments: &[Segment]) -> Vec<(String, String)> {
 
 /// Every value a segment passes to a nested message's or a switch's parameters, which encode reads
 /// and never writes.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) fn arguments(segments: &[Segment]) -> Vec<&Expr> {
     segments
         .iter()
@@ -406,7 +408,7 @@ pub(crate) fn arguments(segments: &[Segment]) -> Vec<&Expr> {
 }
 
 /// Every expression in the segments, and whether it gives a number or a condition.
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+#[cfg(feature = "walk")]
 pub(crate) fn expressions(segments: &[Segment]) -> Vec<(Expr, Ty)> {
     let mut out: Vec<(Expr, Ty)> = Vec::new();
     let mut conditions: Vec<(Expr, Ty)> = Vec::new();

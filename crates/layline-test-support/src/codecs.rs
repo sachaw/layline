@@ -1,8 +1,6 @@
 //! Text codecs a format names, written as a consumer writes them.
-#![allow(dead_code)]
 
-use layline::{Buffer, EncodeError};
-use layline_core::TextCodec;
+use layline::{Buffer, EncodeError, ParseError, TextCodec};
 
 /// US-ASCII: one byte per character, refusing bytes above `0x7F` and characters past `U+007F`.
 pub struct Ascii;
@@ -10,8 +8,11 @@ pub struct Ascii;
 impl TextCodec for Ascii {
     const ENCODE_FALLIBLE: bool = true;
 
-    fn decode(bytes: &[u8]) -> Option<String> {
-        bytes.is_ascii().then(|| bytes.iter().map(|&b| char::from(b)).collect())
+    fn decode(bytes: &[u8]) -> Result<String, ParseError> {
+        match bytes.iter().position(|b| !b.is_ascii()) {
+            Some(at) => Err(ParseError::Malformed { field: "Ascii", at }),
+            None => Ok(bytes.iter().map(|&b| char::from(b)).collect()),
+        }
     }
 
     fn encode_char<B: Buffer>(c: char, out: &mut B) -> Result<(), EncodeError> {
@@ -32,8 +33,8 @@ pub struct Latin1;
 impl TextCodec for Latin1 {
     const ENCODE_FALLIBLE: bool = true;
 
-    fn decode(bytes: &[u8]) -> Option<String> {
-        Some(bytes.iter().map(|&b| char::from(b)).collect())
+    fn decode(bytes: &[u8]) -> Result<String, ParseError> {
+        Ok(bytes.iter().map(|&b| char::from(b)).collect())
     }
 
     fn encode_char<B: Buffer>(c: char, out: &mut B) -> Result<(), EncodeError> {

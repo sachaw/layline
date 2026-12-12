@@ -1,8 +1,7 @@
 //! Byte mode over an 80-byte C-struct-shaped telemetry record.
 
 #![cfg(feature = "derive")]
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::fixtures;
 
 use fixtures::NavState;
 use layline::Layout;

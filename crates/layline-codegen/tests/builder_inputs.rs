@@ -1,11 +1,8 @@
-#[path = "support/mod.rs"]
-mod support;
-
 use layline_codegen::{
     Collection, Container, Count, Discriminant, Endian, Expr, Field, Invalid, Kind, LayoutDef,
     MessageDef, Scalar, Segment,
 };
-use support::{bytes, validate_layout, validate_message};
+use layline_test_support::model::{bytes, validate_layout, validate_message};
 
 #[test]
 fn a_field_whose_type_is_not_a_type_is_invalid_not_a_panic() {

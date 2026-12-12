@@ -3,7 +3,7 @@
 #![cfg(feature = "derive")]
 
 use layline::table::{By, SegmentDef, Span, Start};
-use layline::{Buffer, Choice, EncodeError, Message, ParseError};
+use layline::{Buffer, Choice, EncodeError, Message, ParseError, Reader};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Blob(Vec<u8>);
@@ -25,15 +25,9 @@ impl Message for Blob {
         ),
     ];
 
-    fn decode_with_nested(
-        bytes: &[u8],
-        _depth: u32,
-        _ctx: (),
-    ) -> Result<(Self, usize), ParseError> {
-        let short = |need_bytes| ParseError::Short { need_bytes, got_bytes: bytes.len(), at: 0 };
-        let n = usize::from(*bytes.first().ok_or(short(1))?);
-        let data = bytes.get(1..1 + n).ok_or(short(1 + n))?;
-        Ok((Blob(data.to_vec()), 1 + n))
+    fn decode_from(reader: &mut Reader<'_>, _depth: u32, _ctx: ()) -> Result<Self, ParseError> {
+        let [n] = reader.array()?;
+        Ok(Blob(reader.take(usize::from(n))?.to_vec()))
     }
 
     const ENCODE_FALLIBLE: bool = true;
@@ -99,16 +93,16 @@ fn a_hand_written_message_nests_switches_and_fills() {
 fn the_hand_written_refusal_is_the_parents_refusal() {
     assert_eq!(
         Packet::decode(&[1, 5, b'a']),
-        Err(ParseError::Short { need_bytes: 6, got_bytes: 2, at: 1 })
+        Err(ParseError::Short { need_bytes: 6, got_bytes: 2, at: 2 })
     );
     assert_eq!(
         Body::decode(1, &[9]),
-        Err(ParseError::Short { need_bytes: 10, got_bytes: 1, at: 0 }),
+        Err(ParseError::Short { need_bytes: 10, got_bytes: 1, at: 1 }),
         "`decode_with` returns the arm's own error, with `at` counted from the arm's first byte"
     );
     assert_eq!(
         Packet::decode(&[2, 0, 7, 3, b'x']),
-        Err(ParseError::Short { need_bytes: 4, got_bytes: 2, at: 3 })
+        Err(ParseError::Short { need_bytes: 4, got_bytes: 2, at: 4 })
     );
 }
 

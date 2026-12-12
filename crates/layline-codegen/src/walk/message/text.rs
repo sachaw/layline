@@ -1,4 +1,4 @@
-//! Text fields: codec lookup, decode and encode.
+//! Text fields: codec lookup and encode.
 
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;
@@ -6,35 +6,17 @@ use quote::quote;
 use super::prefix::Prefix;
 use crate::root::Prelude;
 use crate::walk::path;
+use crate::walk::tokens::int;
 use crate::{Len, Root};
 
-/// Strip the zero padding from the end of a fixed run of text.
-pub(super) fn text_unpad() -> TokenStream {
-    quote! {
-        let __s = &__s[..__s.iter().rposition(|__b| *__b != 0).map_or(0, |__i| __i + 1)];
-    }
-}
-
 /// The `TextCodec` a text field names, or UTF-8 for a bare `#[text]`.
-fn text_codec(codec: &Option<String>, root: &Root) -> TokenStream {
+pub(super) fn text_codec(codec: &Option<String>, root: &Root) -> TokenStream {
     match codec {
         Some(ty) => {
             let p = path(ty);
             quote!(#p)
         }
         None => quote!(#root::__private::Utf8),
-    }
-}
-
-/// Decode the text in `__s`. Bytes the codec rejects are `Malformed`.
-pub(super) fn text_decode(codec: &Option<String>, what: &str, root: &Root) -> TokenStream {
-    let Prelude { some, none, err, .. } = root.prelude();
-    let codec = text_codec(codec, root);
-    quote! {
-        match <#codec as #root::__private::TextCodec>::decode(__s) {
-            #some(__t) => __t,
-            #none => return #err(#root::ParseError::Malformed { field: #what, at: __at }),
-        }
     }
 }
 
@@ -58,7 +40,7 @@ pub(super) fn text_write(
             let term = Literal::u8_unsuffixed(*terminator);
             (
                 quote! {
-                    if __text.contains(&#term) {
+                    if out.since(__mark).contains(&#term) {
                         return #err(#root::EncodeError::Delimiter { field: #field, byte: #term });
                     }
                 },
@@ -66,15 +48,20 @@ pub(super) fn text_write(
             )
         }
         Len::Bytes(n) => {
-            let lit = Literal::usize_unsuffixed(*n);
+            let lit = int(*n);
             (
                 quote! {
-                    #root::EncodeError::cap(#field, __text.len(), #lit)?;
-                    if __text.last() == #some(&0) {
+                    #root::EncodeError::cap(#field, out.since(__mark).len(), #lit)?;
+                    if out.since(__mark).last() == #some(&0) {
                         return #err(#root::EncodeError::Delimiter { field: #field, byte: 0 });
                     }
                 },
-                quote! { out.pad(__mark + #lit - out.len())?; },
+                quote! {
+                    out.pad(::core::primitive::usize::saturating_sub(
+                        #lit,
+                        out.since(__mark).len(),
+                    ))?;
+                },
             )
         }
         Len::Field { .. } | Len::Fill | Len::Prefix { .. } => (quote!(), quote!()),
@@ -89,9 +76,8 @@ pub(super) fn text_write(
             let __mark = out.len();
             for __c in #value.chars() {
                 <#codec as #root::__private::TextCodec>::encode_char(__c, &mut *out)
-                    .map_err(|__e| __e.named(#field))?;
+                    .map_err(|__error| __error.named(#field))?;
             }
-            let __text = &out.written()[__mark..];
             #refuse
             #close
             #stamp

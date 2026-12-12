@@ -17,6 +17,7 @@ use quote::quote;
 use layline_codegen::{Endian, Root};
 
 use crate::claim::At;
+pub(crate) use access::hex;
 use asserts::Asserts;
 use declared::{Internal, Overlay, Prim};
 pub(crate) use field::STRICT_BOOL;
@@ -217,7 +218,7 @@ impl Plan<'_> {
             .filter_map(|item| nested_ty(&item.body))
             .map(|ty| quote!(<#ty as #root::Layout>::DECODE_FALLIBLE))
             .collect();
-        (!nested.is_empty()).then(|| quote!(#(#nested)||*))
+        (!nested.is_empty()).then(|| layline_codegen::__derive::refusal(false, &nested))
     }
 
     /// Whether `encode` returns a `Result`, as a `bool` expression: `true` for a layout that
@@ -278,7 +279,7 @@ fn body_ty(body: &Body) -> TokenStream {
         }
         Body::Nested { ty, .. } => quote!(#ty),
         Body::Repeat { body, len } => {
-            let elem = body_ty(body);
+            let (elem, len) = (body_ty(body), access::size(*len));
             quote!([#elem; #len])
         }
     }

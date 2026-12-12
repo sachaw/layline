@@ -328,12 +328,34 @@ pub trait Layout: Sized {
     /// Every field, in ascending order, covering `WIRE_BYTES * 8` bits.
     const FIELDS: &'static [crate::table::FieldDef<'static>];
 
-    /// Whether the inherent `decode` returns a `Result`, as it does when the layout checks its own
-    /// bytes or nests a layout that does.
+    /// Whether [`decode`](Self::decode) returns a `Result`, as it does when the layout checks its
+    /// own bytes or nests a layout that does.
     ///
     /// Read by the parent, since a derive cannot see a field's type. See [`Decoded`].
     #[doc(hidden)]
     const DECODE_FALLIBLE: bool = false;
+
+    /// The wire bytes: `[u8; WIRE_BYTES]`.
+    type Wire;
+
+    /// What [`decode`](Self::decode) returns: `Result<Self, ParseError>` for a layout that checks
+    /// its bytes or nests one that does, and `Self` otherwise.
+    type Decoded;
+
+    /// What [`encode`](Self::encode) returns: `Result<Self::Wire, EncodeError>` for a layout that
+    /// refuses a value or holds a type that does, and [`Wire`](Self::Wire) otherwise.
+    type Encoded;
+
+    /// Decode from wire bytes.
+    #[must_use = "the value, or why the bytes have none"]
+    fn decode(wire: &Self::Wire) -> Self::Decoded;
+
+    /// Encode to wire bytes.
+    ///
+    /// A field declared narrower than its type refuses a value too wide for it, or under
+    /// `truncate` keeps the value's low bits.
+    #[must_use = "the bytes, or why the value has none"]
+    fn encode(&self) -> Self::Encoded;
 
     /// Decode from a slice.
     ///
@@ -362,8 +384,8 @@ pub trait Layout: Sized {
     }
 
     /// Whether encode can refuse a value, as it can when the type declares something a value
-    /// can violate or holds a type that does. The inherent encode a derive writes returns a
-    /// `Result` exactly then; the trait's methods always do.
+    /// can violate or holds a type that does. [`encode`](Self::encode) returns a `Result`
+    /// exactly then; [`encode_into`](Self::encode_into) always does.
     ///
     /// Read by a holder, since a derive cannot see a field's type.
     const ENCODE_FALLIBLE: bool = false;
@@ -407,6 +429,59 @@ pub trait Layout: Sized {
             .ranges(Self::RANGES)
             .covering(Self::COVERED)
     }
+}
+
+/// A [`Layout`] whose bits fill one unsigned integer.
+pub trait Word: Layout {
+    /// The integer: `u8`, `u16`, `u32` or `u64`.
+    type Bits;
+
+    /// What [`to_bits`](Self::to_bits) returns: `Result<Self::Bits, EncodeError>` when
+    /// [`encode`](Layout::encode) returns a `Result`, and [`Bits`](Self::Bits) otherwise.
+    type EncodedBits;
+
+    /// Decode from the container as an integer, bit `n` of `bits` being container bit `n`.
+    #[must_use = "the value, or why the bits have none"]
+    fn from_bits(bits: Self::Bits) -> Self::Decoded;
+
+    /// Encode to the container as an integer.
+    #[must_use = "the bits, or why the value has none"]
+    fn to_bits(&self) -> Self::EncodedBits;
+}
+
+/// The fixed fields of a message, which the message reads and writes in the order `O`.
+#[doc(hidden)]
+pub trait Block: Sized {
+    /// Every field, as [`Layout::FIELDS`].
+    const FIELDS: &'static [FieldDef<'static>];
+
+    /// Whether [`encode_in`](Self::encode_in) can refuse a value.
+    const ENCODE_FALLIBLE: bool;
+
+    /// The wire bytes.
+    type Wire;
+
+    /// The fields in declaration order, as a tuple: a nested layout by reference, any other by
+    /// value.
+    type Held<'a>;
+
+    /// Decode from a slice.
+    ///
+    /// # Errors
+    ///
+    /// [`Short`](crate::ParseError::Short) if the slice is not the block's size. Otherwise a
+    /// check a field declares.
+    fn decode_slice_in<O: crate::order::ByteOrder>(bytes: &[u8])
+    -> Result<Self, crate::ParseError>;
+
+    /// Encode the fields.
+    ///
+    /// # Errors
+    ///
+    /// A value its field refuses.
+    fn encode_in<O: crate::order::ByteOrder>(
+        held: Self::Held<'_>,
+    ) -> Result<Self::Wire, crate::EncodeError>;
 }
 
 #[cfg(test)]

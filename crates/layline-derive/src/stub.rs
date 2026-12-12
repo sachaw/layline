@@ -19,6 +19,15 @@ pub fn layout(input: &DeriveInput) -> TokenStream {
             const NAME: &'static ::core::primitive::str = "";
             const WIRE_BYTES: ::core::primitive::usize = 0;
             const FIELDS: &'static [#root::table::FieldDef<'static>] = &[];
+            type Wire = [::core::primitive::u8; 0];
+            type Decoded = Self;
+            type Encoded = Self::Wire;
+            fn decode(_: &Self::Wire) -> Self {
+                ::core::unimplemented!()
+            }
+            fn encode(&self) -> Self::Wire {
+                ::core::unimplemented!()
+            }
             fn decode_slice(
                 _: &[::core::primitive::u8],
             ) -> ::core::result::Result<Self, #root::ParseError> {
@@ -27,7 +36,7 @@ pub fn layout(input: &DeriveInput) -> TokenStream {
             fn encode_into<__B: #root::Buffer>(
                 &self,
                 _: &mut __B,
-            ) -> ::core::result::Result<(), #root::Overflow> {
+            ) -> ::core::result::Result<(), #root::EncodeError> {
                 ::core::unimplemented!()
             }
         }
@@ -48,13 +57,12 @@ pub fn message(input: &DeriveInput) -> TokenStream {
                 const NAME: &'static ::core::primitive::str = "";
                 type Ctx = ();
                 const ARMS: &'static [#root::table::ArmDef<'static>] = &[];
-                fn decode_with_nested(
+                fn decode_from(
                     _: ::core::primitive::i64,
-                    _: &[::core::primitive::u8],
+                    _: &mut #root::Reader<'_>,
                     _: ::core::primitive::u32,
                     _: (),
-                ) -> ::core::result::Result<(Self, ::core::primitive::usize), #root::ParseError>
-                {
+                ) -> ::core::result::Result<Self, #root::ParseError> {
                     ::core::unimplemented!()
                 }
                 fn discriminant(&self) -> ::core::option::Option<::core::primitive::i64> {
@@ -75,19 +83,18 @@ pub fn message(input: &DeriveInput) -> TokenStream {
                 const NAME: &'static ::core::primitive::str = "";
                 type Ctx = ();
                 const SEGMENTS: &'static [#root::table::SegmentDef<'static>] = &[];
-                fn decode_with_nested(
-                    _: &[::core::primitive::u8],
+                fn decode_from(
+                    _: &mut #root::Reader<'_>,
                     _: ::core::primitive::u32,
                     _: (),
-                ) -> ::core::result::Result<(Self, ::core::primitive::usize), #root::ParseError>
-                {
+                ) -> ::core::result::Result<Self, #root::ParseError> {
                     ::core::unimplemented!()
                 }
                 fn encode_into_with<__B: #root::Buffer>(
                     &self,
                     _: &mut __B,
                     _: (),
-                ) -> ::core::result::Result<(), #root::Overflow> {
+                ) -> ::core::result::Result<(), #root::EncodeError> {
                     ::core::unimplemented!()
                 }
             }
@@ -151,7 +158,7 @@ pub fn dispatch(input: &DeriveInput) -> TokenStream {
             fn encode_into<__B: #root::Buffer>(
                 &self,
                 _: &mut __B,
-            ) -> ::core::result::Result<(), #root::Overflow> {
+            ) -> ::core::result::Result<(), #root::EncodeError> {
                 ::core::unimplemented!()
             }
         }

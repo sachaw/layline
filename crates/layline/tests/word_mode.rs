@@ -2,10 +2,8 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/oracle.rs"]
-mod oracle;
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::oracle;
+use layline_test_support::rng;
 
 use layline::{FieldCodec, Layout};
 use oracle::WordBits;

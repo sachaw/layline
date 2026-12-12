@@ -7,8 +7,7 @@
 
 use layline::{EncodeError, Message, ParseError};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// Bytes counted by its holder.
 #[derive(Message, Debug, Clone, PartialEq)]
@@ -135,7 +134,7 @@ fn random_lengths_decode_or_are_refused() {
         r.fill(&mut wire);
         wire[0] %= 8;
         wire[1] %= 8;
-        let len = 2 + (r.next() % 7) as usize;
+        let len = 2 + (r.word() % 7) as usize;
         let wire = &wire[..len];
         let n = i64::from(wire[0]) - 1 - i64::from(wire[1]);
         match Extension::decode(wire) {

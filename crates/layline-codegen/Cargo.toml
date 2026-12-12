@@ -3,12 +3,13 @@ name = "layline-codegen"
 description = "Rust source generation for layline."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/layline-codegen"
 keywords.workspace = true
 categories.workspace = true
-include = ["/src", "/LICENSE"]
+include = ["/src", "/lints", "/LICENSE"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -29,3 +30,4 @@ prettyplease = { version = "0.3", optional = true }
 [dev-dependencies]
 layline = { path = "../layline", features = ["alloc"] }
 layline-core = { path = "../layline-core", features = ["num"] }
+layline-test-support = { path = "../layline-test-support" }

@@ -1,4 +1,5 @@
 //! `#[derive(FieldCodec)]` for fixed-width newtypes and enums.
+use layline_codegen::__derive::int_as;
 use layline_codegen::{BitOrder, Root, Scalar, Spelling};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -146,7 +147,7 @@ impl Width {
         if self.bits == 64 {
             return raw;
         }
-        let mask = LitInt::new(&format!("{}u64", self.max()), Span::call_site());
+        let mask = crate::layout::hex(u128::from(self.max()), "u64");
         quote!(#raw & #mask)
     }
 }
@@ -271,18 +272,22 @@ fn newtype(
     let ident = &input.ident;
     let bits = width.bits;
     let masked = width.mask(quote!(raw));
+    let long = if inner == 64 {
+        quote!(self.0)
+    } else if signed {
+        quote!(::core::primitive::i64::from(self.0))
+    } else {
+        quote!(::core::primitive::u64::from(self.0))
+    };
     let (build, unwrap) = if signed {
-        let shift = proc_macro2::Literal::u32_unsuffixed(64 - bits);
-        let mask = width.mask(quote!(self.0 as ::core::primitive::i64 as ::core::primitive::u64));
         (
-            quote!(Self(((((#masked) << #shift) as ::core::primitive::i64) >> #shift) as #ty)),
-            quote!(#mask),
+            quote!(Self(<#ty as #root::__private::value::Raw>::from_raw(raw, #bits))),
+            width.mask(quote!(#long.cast_unsigned())),
         )
     } else if inner == 64 {
-        // No cast, to avoid `clippy::unnecessary_cast` in user code.
-        (quote!(Self(#masked)), width.mask(quote!(self.0)))
+        (quote!(Self(#masked)), width.mask(long.clone()))
     } else {
-        (quote!(Self((#masked) as #ty)), width.mask(quote!((self.0 as ::core::primitive::u64))))
+        (quote!(Self(#root::__private::value::Low::<#ty>::low(#masked))), width.mask(long.clone()))
     };
 
     // A value wider than `bits` would not decode back, so encode refuses it.
@@ -290,11 +295,10 @@ fn newtype(
         let name = ident.to_string();
         let fits = if signed {
             let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
-            let (lo, hi) =
-                (proc_macro2::Literal::i64_suffixed(lo), proc_macro2::Literal::i64_suffixed(hi));
-            quote!((#lo..=#hi).contains(&(self.0 as ::core::primitive::i64)))
+            let (lo, hi) = (int_as(lo, "i64"), int_as(hi, "i64"));
+            quote!((#lo..=#hi).contains(&#long))
         } else {
-            quote!((self.0 as ::core::primitive::u64) >> #bits == 0)
+            quote!(self.0 >> #bits == 0)
         };
         (
             quote!(
@@ -308,7 +312,7 @@ fn newtype(
                     } else {
                         ::core::result::Result::Err(#root::EncodeError::Unfit {
                             field: #name,
-                            value: self.0 as ::core::primitive::i128,
+                            value: ::core::primitive::i128::from(self.0),
                             bits: #bits,
                         })
                     }
@@ -351,12 +355,12 @@ fn wire_int_impl(ident: &syn::Ident, root: &Root) -> TokenStream {
         impl #root::WireInt for #ident {
             #[inline]
             fn to_i64(&self) -> ::core::primitive::i64 {
-                <Self as #root::FieldCodec>::to_raw(self) as ::core::primitive::i64
+                <Self as #root::FieldCodec>::to_raw(self).cast_signed()
             }
 
             #[inline]
             fn from_i64(n: ::core::primitive::i64) -> Self {
-                <Self as #root::FieldCodec>::from_raw(n as ::core::primitive::u64)
+                <Self as #root::FieldCodec>::from_raw(n.cast_unsigned())
             }
         }
     }
@@ -601,7 +605,7 @@ fn expand_enum(
     root: &Root,
 ) -> TokenStream {
     let bits = width.bits;
-    let value_lit = |v: u64| LitInt::new(&format!("{v}u64"), Span::call_site());
+    let value_lit = |v: u64| int_as(v, "u64");
 
     let (decode_arms, decode_tail): (Vec<_>, TokenStream) = match &open {
         Some(open) => {
@@ -613,7 +617,11 @@ fn expand_enum(
                 })
                 .collect();
             let (id, ty) = (open.ident, open.ty);
-            let carried = if open.collection == 64 { quote!(other) } else { quote!(other as #ty) };
+            let carried = if open.collection == 64 {
+                quote!(other)
+            } else {
+                quote!(#root::__private::value::Low::<#ty>::low(other))
+            };
             (arms, quote!(other => Self::#id(#carried),))
         }
         None => {
@@ -641,9 +649,9 @@ fn expand_enum(
         let carried = if open.collection == 64 {
             quote!(*raw)
         } else {
-            quote!(*raw as ::core::primitive::u64)
+            quote!(::core::primitive::u64::from(*raw))
         };
-        let carried = if open.collection > bits { width.mask(quote!((#carried))) } else { carried };
+        let carried = if open.collection > bits { width.mask(carried) } else { carried };
         quote!(Self::#id(raw) => #carried,)
     });
 
@@ -661,10 +669,10 @@ fn expand_enum(
                         &self,
                     ) -> ::core::result::Result<::core::primitive::u64, #root::EncodeError> {
                         match self {
-                            Self::#id(raw) if (*raw as ::core::primitive::u64) >> #bits != 0 => {
+                            Self::#id(raw) if *raw >> #bits != 0 => {
                                 ::core::result::Result::Err(#root::EncodeError::Unfit {
                                     field: #name,
-                                    value: *raw as ::core::primitive::i128,
+                                    value: ::core::primitive::i128::from(*raw),
                                     bits: #bits,
                                 })
                             }

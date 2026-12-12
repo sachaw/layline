@@ -4,8 +4,9 @@
 
 pub use layline_core::{
     BitCodec, BitReader, BitWriter, Buffer, Checksum, Choice, Dispatch, EncodeError, Extent,
-    FieldCodec, Fixed, I, Layout, LayoutError, MAX_NESTING_DEPTH, Message, MessageRef, Nonzero,
-    Overflow, ParseError, Slot, Stated, U, VarCodec, View, WireInt, audit, checksum, order, table,
+    FieldCodec, Fixed, I, Layout, LayoutError, MAX_NESTING_DEPTH, Mark, Message, MessageRef,
+    Nonzero, Overflow, ParseError, Reader, Slot, Stated, U, VarCodec, View, Window, WireInt, Word,
+    audit, checksum, order, table,
 };
 
 #[cfg(feature = "derive")]

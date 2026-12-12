@@ -11,8 +11,7 @@ use layline::{EncodeError, Layout, Message, ParseError, Stated};
 /// CRC-32/ISO-HDLC, as Ethernet and zlib use.
 type Crc32IsoHdlc = Crc<u32, 0xEDB8_8320, 0xFFFF_FFFF, 0xFFFF_FFFF, true>;
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// The RTP fixed header, as far as padding needs it.
 #[derive(Layout, Debug, Clone, PartialEq, Eq, Default)]
@@ -228,7 +227,7 @@ fn random_bytes_decode_to_what_encodes_back() {
     let mut r = rng::Rng(0x7A11_0000_0000_0001);
     let mut padded = 0;
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; 4 + (r.next() % 24) as usize];
+        let mut buf = vec![0u8; 4 + (r.word() % 24) as usize];
         r.fill(&mut buf);
         buf[0] = 0x80 | (buf[0] & 0x20);
         if let Some(last) = buf.last_mut() {
@@ -415,11 +414,11 @@ fn hostile_dw_packets_are_refused_or_encode_back() {
     let mut r = rng::Rng(0x7A11_0000_0000_0D30);
     let mut read = [0usize; 2];
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; 8 + (r.next() % 16) as usize];
+        let mut buf = vec![0u8; 8 + (r.word() % 16) as usize];
         r.fill(&mut buf);
         buf[0] = 0x90 | (buf[0] & 0x2F);
         buf[1] %= 3;
-        if !r.next().is_multiple_of(8) {
+        if !r.word().is_multiple_of(8) {
             buf[4..8].copy_from_slice(&[0, 16, 0, 2]);
         }
         if let Some(last) = buf.last_mut() {

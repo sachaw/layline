@@ -37,6 +37,7 @@ jobs:
       - run: cargo test --workspace --no-default-features
       - run: cargo test --workspace --release
       - run: cargo doc --workspace --all-features --no-deps
+      - run: cargo clippy -p layline-lint-corpus --all-targets
       - run: cargo hack build -p layline-core --feature-powerset --target thumbv7em-none-eabihf
       - run: cargo build -p layline --no-default-features --features derive --target thumbv7em-none-eabihf
 

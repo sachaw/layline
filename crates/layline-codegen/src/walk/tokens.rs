@@ -1,6 +1,6 @@
 //! Model values as tokens: types, attributes and field declarations.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 
 use crate::root::Prelude;
@@ -17,14 +17,19 @@ pub fn collection_ty(kind: &Kind) -> String {
 /// `#[derive(Debug, Clone, PartialEq, ...)]` for a generated item, then one `#[cfg_attr(..)]`
 /// for each predicate the derives name.
 ///
-/// The item's own derives follow the module's.
+/// `Eq` follows `PartialEq` when `eq`: every field of the item is `Eq`. The item's own derives
+/// follow the module's.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`], naming `derives`, for an entry that is not a path a `#[derive]` can name,
 /// a `cfg` that is not a predicate, or a path listed twice.
 #[cfg(feature = "emit")]
-pub fn derive_attr(module: &[crate::Derive], item: &[crate::Derive]) -> Result<TokenStream, Error> {
+pub fn derive_attr(
+    module: &[crate::Derive],
+    item: &[crate::Derive],
+    eq: bool,
+) -> Result<TokenStream, Error> {
     let mut always = TokenStream::new();
     let mut gated: Vec<(String, syn::Meta, Vec<syn::Path>)> = Vec::new();
     let mut listed: Vec<&str> = Vec::new();
@@ -64,8 +69,9 @@ pub fn derive_attr(module: &[crate::Derive], item: &[crate::Derive]) -> Result<T
 
     let gates =
         gated.iter().map(|(_, cfg, paths)| quote! { #[cfg_attr(#cfg, derive(#(#paths),*))] });
+    let eq = (eq && !listed.contains(&"Eq")).then(|| quote!(, Eq));
     Ok(quote! {
-        #[derive(Debug, Clone, PartialEq #always)]
+        #[derive(Debug, Clone, PartialEq #eq #always)]
         #(#gates)*
     })
 }
@@ -74,6 +80,32 @@ pub fn derive_attr(module: &[crate::Derive], item: &[crate::Derive]) -> Result<T
 #[cfg(feature = "emit")]
 fn invalid(why: String) -> Error {
     Error::Invalid(String::from("derives"), Invalid::Other(why))
+}
+
+/// An integer literal, with a long one's digits grouped in threes.
+pub fn int(n: impl core::fmt::Display) -> Literal {
+    grouped(&n.to_string(), "")
+}
+
+/// [`int`], with a type suffix.
+pub fn int_as(n: impl core::fmt::Display, ty: &str) -> Literal {
+    grouped(&n.to_string(), ty)
+}
+
+fn grouped(text: &str, suffix: &str) -> Literal {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", text),
+    };
+    let mut out = String::from(sign);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && digits.len() >= 5 && (digits.len() - i).is_multiple_of(3) {
+            out.push('_');
+        }
+        out.push(digit);
+    }
+    out.push_str(suffix);
+    out.parse().expect("digits, grouped, are a literal")
 }
 
 /// Parses a type path that validation already accepted.
@@ -133,7 +165,7 @@ fn carrier_tokens(kind: &Kind) -> TokenStream {
     match kind {
         Kind::Scalar(s) => scalar_ty(*s),
         Kind::Array(s, dims) => dims.iter().rev().fold(scalar_ty(*s), |t, d| {
-            let d = proc_macro2::Literal::usize_unsuffixed(*d);
+            let d = int(*d);
             quote!([#t; #d])
         }),
         Kind::Codec { ty, .. } | Kind::Nested { ty, .. } => {
@@ -142,7 +174,7 @@ fn carrier_tokens(kind: &Kind) -> TokenStream {
         }
         Kind::NestedArray { ty, len, .. } => {
             let p = path(ty);
-            let len = proc_macro2::Literal::usize_unsuffixed(*len);
+            let len = int(*len);
             quote!([#p; #len])
         }
         Kind::Var { ty } => {
@@ -194,7 +226,7 @@ fn field_attrs(kind: &Kind, bit_addressed: bool) -> TokenStream {
         Some(WidthAttr::Codec(n)) => (quote!(codec), n),
         Some(WidthAttr::Bytes(n)) => (quote!(bytes), n),
     };
-    let n = proc_macro2::Literal::u64_unsuffixed(n);
+    let n = int(n);
     quote! { #[#key(#n)] }
 }
 
@@ -211,7 +243,7 @@ fn position_attr(position: Option<Position>) -> TokenStream {
         return quote!();
     };
     let noun = ident(s.unit.name());
-    let pos = proc_macro2::Literal::u64_unsuffixed(s.pos);
+    let pos = int(s.pos);
     quote! { #[at(#noun = #pos)] }
 }
 
@@ -222,8 +254,8 @@ fn assert_attr(f: &Field) -> TokenStream {
         quote! { #[magic(#lit)] }
     });
     let range = f.range.map(|b| {
-        let lo = b.lo.map(proc_macro2::Literal::i64_unsuffixed);
-        let hi = b.hi.map(proc_macro2::Literal::i64_unsuffixed);
+        let lo = b.lo.map(int);
+        let hi = b.hi.map(int);
         quote! { #[range(#lo..=#hi)] }
     });
     let check = match &f.kind {
@@ -324,18 +356,15 @@ fn visibility_tokens(visibility: &Option<alloc::string::String>) -> TokenStream 
 pub(crate) fn hidden_block(
     root: &Root,
     name: &proc_macro2::Ident,
-    len: &proc_macro2::Literal,
+    len: &Literal,
     endian: &TokenStream,
     fields: TokenStream,
 ) -> TokenStream {
     let crate_arg = root.crate_arg();
     quote! {
-        #[derive(Debug, Clone, PartialEq, #root::Layout)]
+        #[derive(#root::Layout)]
         #[layout(bytes = #len #endian, internal #crate_arg)]
-        #[doc(hidden)]
-        // Whether the block can be `Eq` depends on its field types, which the walk cannot see.
-        #[allow(clippy::derive_partial_eq_without_eq)]
-        pub struct #name {
+        struct #name {
             #fields
         }
     }
@@ -360,7 +389,22 @@ pub(crate) fn block_field(f: &Field, root: &Root) -> TokenStream {
     let attrs = field_attrs(kind, false);
     let asserts = assert_attr(f);
     let ty = kind_ty(kind, root);
-    quote! { #attrs #asserts pub #name: #ty, }
+    quote! { #attrs #asserts #name: #ty, }
+}
+
+/// Decodes the hidden block `sub` from a slice, in the order `__O`.
+pub(crate) fn block_decode(root: &Root, sub: &proc_macro2::Ident) -> TokenStream {
+    quote!(<#sub as #root::__private::Block>::decode_slice_in::<__O>)
+}
+
+/// The bytes of the hidden block `sub` in the order `__O`, from its fields in declaration order:
+/// a nested layout by reference, any other by value.
+pub(crate) fn block_encode(
+    root: &Root,
+    sub: &proc_macro2::Ident,
+    fields: &[TokenStream],
+) -> TokenStream {
+    quote!(<#sub as #root::__private::Block>::encode_in::<__O>((#(#fields,)*))?)
 }
 
 /// One field of a message struct, wrapped in `Option` when `optional`.

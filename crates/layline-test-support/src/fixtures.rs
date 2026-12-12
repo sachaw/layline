@@ -1,5 +1,4 @@
 //! Declarations more than one test file reads.
-#![allow(dead_code)]
 
 use layline::{Layout, Message};
 

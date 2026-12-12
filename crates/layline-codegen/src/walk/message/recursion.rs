@@ -15,6 +15,15 @@ pub(super) fn names_self(ty: &str, owner: &str) -> bool {
     ty == owner || ty == "Self"
 }
 
+/// The message type `ty` as the impl of `owner` names it: `Self` for the owner itself.
+pub(super) fn held_ty(ty: &str, owner: &str) -> TokenStream {
+    if names_self(ty, owner) {
+        return quote!(Self);
+    }
+    let p = path(ty);
+    quote!(#p)
+}
+
 /// The refusal for a field that always contains its own type.
 pub(super) fn unbounded_recursion(owner: &str, field: &str) -> String {
     format!(

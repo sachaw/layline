@@ -50,8 +50,8 @@ pub mod __derive {
     pub use crate::walk::row::FieldDef;
     pub use crate::walk::{
         Check, ChoiceParts, DispatchParts, EnumParts, LayoutParts, MessageParts, WidthAttr,
-        choice_parts, dispatch_parts, enum_parts, field_rows, kind_ty, known, layout_parts,
-        message_parts, refusal, signatures, width_attr,
+        choice_parts, dispatch_parts, enum_parts, field_rows, int, int_as, kind_ty, known,
+        layout_parts, message_parts, refusal, signatures, width_attr,
     };
 }
 
@@ -67,7 +67,8 @@ pub enum Error {
     ///
     /// For example, a type of infinite size, or a verbatim item that declares a codec.
     Refused(String),
-    /// The generated source did not parse. This is a bug in `layline-codegen`.
+    /// The generated source did not parse, or silences a lint. This is a bug in
+    /// `layline-codegen`.
     Internal(String),
 }
 

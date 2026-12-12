@@ -108,7 +108,7 @@ pub(super) fn lower(p: &Parsed) -> syn::Result<(MessageDef, Vec<TokenStream>)> {
         if let Body::Fixed { kind, .. } | Body::Opt { kind, .. } = &f.body
             && let Some(ty) = nestable_ty(kind)
         {
-            checks.push(nestable_check(&f.name, ty, f.span, &p.root));
+            checks.push(nestable_check(ty, f.span, &p.root));
         }
         match &f.body {
             Body::Bits { .. } => {
@@ -123,9 +123,9 @@ pub(super) fn lower(p: &Parsed) -> syn::Result<(MessageDef, Vec<TokenStream>)> {
             Body::Value { kind, .. } => {
                 flush(&mut segments, &mut block);
                 if let Kind::Var { ty } = kind {
-                    checks.push(var_codec_check(&f.name, ty, f.span, &p.root));
+                    checks.push(var_codec_check(ty, f.span, &p.root));
                     if named.iter().any(|n| *n == f.name) {
-                        checks.push(wire_int_check(&f.name, ty, f.span, &p.root));
+                        checks.push(wire_int_check(ty, f.span, &p.root));
                     }
                 }
                 segments.push(Segment::Value {
@@ -141,7 +141,7 @@ pub(super) fn lower(p: &Parsed) -> syn::Result<(MessageDef, Vec<TokenStream>)> {
                     checks.push(element_size_check(&f.name, a, &p.root));
                 }
                 if let Kind::Var { ty } = element {
-                    checks.push(var_codec_check(&f.name, ty, f.span, &p.root));
+                    checks.push(var_codec_check(ty, f.span, &p.root));
                 }
                 segments.push(Segment::Repeat {
                     position: f.position.map(|a| a.position),
@@ -247,7 +247,7 @@ pub(super) fn lower(p: &Parsed) -> syn::Result<(MessageDef, Vec<TokenStream>)> {
             Body::Opt { when, present, kind, claims } => {
                 flush(&mut segments, &mut block);
                 if let Kind::Var { ty } = kind {
-                    checks.push(var_codec_check(&f.name, ty, f.span, &p.root));
+                    checks.push(var_codec_check(ty, f.span, &p.root));
                 }
                 if let Some(when) = when
                     && let Some((by, t)) = when.tested()
@@ -345,8 +345,8 @@ fn nestable_ty(kind: &Kind) -> Option<&str> {
     }
 }
 
-fn nestable_check(name: &str, ty: &str, span: Span, root: &Root) -> TokenStream {
-    check::bound("is_nestable", name, &path(ty), quote!(__private::Nestable), span, root)
+fn nestable_check(ty: &str, span: Span, root: &Root) -> TokenStream {
+    check::bound("nestable", &path(ty), span, root)
 }
 
 fn flag_carrier_check(
@@ -420,10 +420,10 @@ fn referenced(p: &Parsed) -> Vec<&str> {
     names
 }
 
-fn wire_int_check(name: &str, ty: &str, span: Span, root: &Root) -> TokenStream {
-    check::bound("carries_an_integer", name, &path(ty), quote!(WireInt), span, root)
+fn wire_int_check(ty: &str, span: Span, root: &Root) -> TokenStream {
+    check::bound("wire_int", &path(ty), span, root)
 }
 
-fn var_codec_check(name: &str, ty: &str, span: Span, root: &Root) -> TokenStream {
-    check::bound("is_self_delimiting", name, &path(ty), quote!(VarCodec), span, root)
+fn var_codec_check(ty: &str, span: Span, root: &Root) -> TokenStream {
+    check::bound("var_codec", &path(ty), span, root)
 }

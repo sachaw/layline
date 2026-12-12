@@ -10,6 +10,7 @@ mod check;
 mod claim;
 mod codec;
 mod dispatch;
+mod expand;
 mod layout;
 mod message;
 #[cfg(test)]
@@ -20,23 +21,18 @@ mod ty;
 mod value;
 mod width;
 
-fn refused(err: syn::Error, stub: proc_macro2::TokenStream) -> TokenStream {
-    let mut out = err.to_compile_error();
-    out.extend(stub);
-    out.into()
-}
-
 /// Derives `Layout` for a fixed-size struct.
 ///
 /// Fields are laid out in declaration order and must cover every bit.
-/// `decode` returns `Result<Self, ParseError>` if the struct uses `#[magic]`, `#[checksum]`,
-/// `#[range]`, `prefix_value`, `internal` or a byte-mode `bool`, or nests a layout whose `decode`
-/// does. Otherwise it returns `Self`.
+/// `Layout::decode` returns `Result<Self, ParseError>` if the struct uses `#[magic]`,
+/// `#[checksum]`, `#[range]`, `prefix_value` or a byte-mode `bool`, or nests a layout whose
+/// `decode` does. Otherwise it returns `Self`. `Layout::Decoded` is that type.
 ///
-/// `encode` is the same choice for values: it returns `Result<[u8; N], EncodeError>` if the struct
-/// declares something a value can break, a `#[range]` or, without `truncate`, an integer narrower
-/// than its type, and `[u8; N]` if it declares nothing and holds nothing that does. A struct that
-/// nests a layout or holds a `FieldCodec` returns what they do, through `Encoded`.
+/// `Layout::encode` is the same choice for values, named by `Layout::Encoded`: it returns
+/// `Result<[u8; N], EncodeError>` if the struct declares something a value can break, a `#[range]`
+/// or, without `truncate`, an integer narrower than its type, and `[u8; N]` if it declares nothing
+/// and holds nothing that does. A struct that nests a layout or holds a `FieldCodec` returns what
+/// they do.
 /// `Layout::ENCODE_FALLIBLE` says which, as `DECODE_FALLIBLE` does for `decode`.
 ///
 /// # Container attributes
@@ -68,7 +64,8 @@ fn refused(err: syn::Error, stub: proc_macro2::TokenStream) -> TokenStream {
 ///   returns `EncodeError::Unfit` rather than write bits that read back as a different value. A
 ///   view's setters always keep the low bits, and a view of a struct whose `encode` can refuse
 ///   comes from it by `TryFrom`.
-/// - `internal`: marks a block that `Message` generates. Makes `decode` fallible.
+/// - `internal`: marks a block that `Message` generates, which implements a hidden trait in place
+///   of `Layout`.
 /// - `crate = path`: the path to `layline`. Default `::layline`.
 ///
 /// # Field attributes
@@ -94,10 +91,11 @@ fn refused(err: syn::Error, stub: proc_macro2::TokenStream) -> TokenStream {
 ///
 /// A `bits = N` layout with `N <= 64` loads into one native register (`u8`, `u16`, `u32` or `u64`,
 /// the smallest that holds `N` bits), and `decode`, `encode` and the view's accessors are inline
-/// shifts and masks on it. When `N` is 8, 16, 32 or 64 the layout also has
-/// `from_bits(uN) -> Self` and `to_bits(&self) -> uN`, which skip the byte array: bit `n` of the
-/// integer is container bit `n`, so `from_bits(u32::from_le_bytes(wire))` is `decode(&wire)` for
-/// an `endian = le` layout. `from_bits` returns what `decode` returns.
+/// shifts and masks on it. When `N` is 8, 16, 32 or 64 the layout also implements `Word`:
+/// `from_bits(uN) -> Self` and `to_bits(&self) -> uN` skip the byte array. Bit `n` of the integer
+/// is container bit `n`, so `from_bits(u32::from_le_bytes(wire))` is `decode(&wire)` for an
+/// `endian = le` layout. `from_bits` returns what `decode` returns, and `to_bits` what `encode`
+/// does, of the integer.
 ///
 /// `Layout` rejects the `Message` attributes `#[count]`, `#[len]`, `#[stride]`, `#[fill]`,
 /// `#[seek]`, `#[text]`, `#[until]`, `#[var]`, `#[message]`, `#[switch]`, `#[when]` and
@@ -125,11 +123,7 @@ fn refused(err: syn::Error, stub: proc_macro2::TokenStream) -> TokenStream {
     )
 )]
 pub fn derive_layout(input: TokenStream) -> TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    match layout::derive(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => refused(err, stub::layout(&input)),
-    }
+    expand::layout(&syn::parse_macro_input!(input as syn::DeriveInput)).into()
 }
 
 /// Derives `Dispatch` for an enum of `Layout` payloads selected by an id.
@@ -163,11 +157,7 @@ pub fn derive_layout(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(Dispatch, attributes(dispatch, value, other))]
 pub fn derive_dispatch(input: TokenStream) -> TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    match dispatch::derive(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => refused(err, stub::dispatch(&input)),
-    }
+    expand::dispatch(&syn::parse_macro_input!(input as syn::DeriveInput)).into()
 }
 
 /// Derives `FieldCodec` and `WireInt` for an integer newtype or an enum of named values, and
@@ -233,11 +223,7 @@ pub fn derive_dispatch(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(FieldCodec, attributes(bits, value, other))]
 pub fn derive_field_codec(input: TokenStream) -> TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    match codec::derive(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => refused(err, stub::field_codec(&input)),
-    }
+    expand::field_codec(&syn::parse_macro_input!(input as syn::DeriveInput)).into()
 }
 
 /// Derives `Message` for a variable-size struct or enum, or `Choice` for an enum that
@@ -600,9 +586,5 @@ pub fn derive_field_codec(input: TokenStream) -> TokenStream {
     )
 )]
 pub fn derive_message(input: TokenStream) -> TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    match message::derive(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => refused(err, stub::message(&input)),
-    }
+    expand::message(&syn::parse_macro_input!(input as syn::DeriveInput)).into()
 }

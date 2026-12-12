@@ -5,8 +5,7 @@
 use layline::{EncodeError, Message, ParseError};
 use layline_core::num::Vlq;
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// A JEL-style record: an id of at most four bytes, then a count of the readings that follow.
 #[derive(Debug, Clone, PartialEq, Message)]
@@ -100,7 +99,7 @@ fn a_random_wire_either_errors_or_round_trips() {
     let mut r = rng::Rng(0x5EED_0F1D);
     let mut decoded = 0;
     for i in 0..4096 {
-        let len = (r.next() as usize) % 16;
+        let len = (r.word() as usize) % 16;
         let mut wire = vec![0u8; len];
         r.fill(&mut wire);
         let Ok((value, used)) = Emitter::decode(&wire) else { continue };

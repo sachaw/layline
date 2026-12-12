@@ -6,8 +6,7 @@
 
 use layline::{EncodeError, Layout, Message, ParseError, Stated};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// The arm a marked packet, or payload type 127, selects: past any 7-bit payload type.
 const DESCRIBED: u8 = 128;
@@ -173,7 +172,7 @@ fn random_headers_select_the_arm_they_state() {
     for _ in 0..10_000 {
         let mut wire = [0u8; 7];
         r.fill(&mut wire);
-        let len = 1 + (r.next() % 7) as usize;
+        let len = 1 + (r.word() % 7) as usize;
         let wire = &wire[..len];
         let (marker, pt) = (wire[0] & 0x80 != 0, wire[0] & 0x7F);
         match DwPacket::decode(wire) {

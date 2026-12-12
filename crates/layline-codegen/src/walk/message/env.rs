@@ -5,7 +5,6 @@ use quote::quote;
 
 use super::cursor::cap_guard;
 use super::eval::{blamed, condition, number};
-use super::patch::nested_accessors;
 use crate::model::{Ty, split_ref};
 use crate::walk::tokens::ident;
 use crate::{Error, Expr, Root};
@@ -108,7 +107,7 @@ impl Env {
         let root = &self.root;
         let n = number(e, &|name, want| self.read(msg, what, name, want), root)?;
         let field = blamed(e, msg);
-        Ok(quote!(#n.ok_or(#root::ParseError::Malformed { field: #field, at: __at })?))
+        Ok(quote!(__r.need(#n, #field)?))
     }
 
     /// `e` as a `bool` read off the wire, or `Malformed` naming the first field it reads.
@@ -116,7 +115,7 @@ impl Env {
         let root = &self.root;
         let c = condition(e, &|name, want| self.read(msg, what, name, want), root)?;
         let field = blamed(e, msg);
-        Ok(quote!(#c.ok_or(#root::ParseError::Malformed { field: #field, at: __at })?))
+        Ok(quote!(__r.need(#c, #field)?))
     }
 
     /// `e` as a `usize`: `Malformed` if it is undefined or negative.
@@ -124,10 +123,7 @@ impl Env {
         let root = &self.root;
         let n = number(e, &|name, want| self.read(msg, what, name, want), root)?;
         let field = blamed(e, msg);
-        Ok(quote! {
-            #root::__private::value::size(#n)
-                .ok_or(#root::ParseError::Malformed { field: #field, at: __at })?
-        })
+        Ok(quote!(__r.need(#root::__private::value::size(#n), #field)?))
     }
 
     /// `let __n = ..;`: read a count or length, and check its cap.
@@ -153,8 +149,8 @@ impl Env {
         match (self.bound(outer), inner) {
             (Some(Bound::Number(read)), None) => Ok(quote!(#root::WireInt::to_i64(&#read))),
             (Some(Bound::Nested(access)), Some(inner)) => {
-                let (get, _) = nested_accessors(msg, outer, inner);
-                Ok(quote!(#root::WireInt::to_i64(#get(&#access))))
+                let f = ident(inner);
+                Ok(quote!(#root::WireInt::to_i64(&#access.#f)))
             }
             (Some(Bound::Nested(_)), None) => Err(Error::Refused(format!(
                 "{msg}: {what} refers to `{field}`, which is a nested layout. \

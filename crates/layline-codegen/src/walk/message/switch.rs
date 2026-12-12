@@ -1,24 +1,24 @@
 //! A switch: the arm an earlier value selects, optionally inside a window.
 
-use proc_macro2::{Literal, TokenStream};
-use quote::quote;
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 
 use super::Check;
 use super::body::{Bind, Item, Own, Walk};
 use super::cursor::windowed;
 use super::eval::number;
 use super::prefix::Prefix;
-use super::recursion::bounded_check;
+use super::recursion::{bounded_check, names_self};
 use super::table::Row;
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int, int_as};
 use crate::walk::{Derived, SlotOf, doc_attr, path, row};
 use crate::{Discriminant, Error, Len, Root, Segment};
 
 /// Assert that every arm of the union `ty` is exactly `bytes` bytes.
 fn tiling_check(owner: &str, field: &str, ty: &str, bytes: usize, root: &Root) -> TokenStream {
     let p = path(ty);
-    let bits = Literal::u64_unsuffixed(bytes as u64 * 8);
+    let bits = int(bytes as u64 * 8);
     let msg = format!(
         "`{owner}`: `{field}` gives union `{ty}` {bytes} bytes, but an arm is not {bytes} bytes wide. \
          Declare the arm's spare bytes as a field"
@@ -35,11 +35,10 @@ impl Walk<'_> {
     pub(super) fn switch(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
         last: bool,
     ) -> Result<(), Error> {
-        let i64 = self.root.prelude().i64;
         let (root, owner) = (self.root, self.owner);
         let Segment::Switch { name: field, on, choice, window, doc, with, .. } = seg else {
             unreachable!("just matched")
@@ -81,18 +80,21 @@ impl Walk<'_> {
         }
         self.rows.push(row);
 
-        let ctx = self.ctx_of(&quote!(<#cty as #root::Choice>::Ctx), field, with, own)?;
+        // Inside its own impl, the catalogue is `Self`.
+        let arms = if names_self(choice, owner) { quote!(Self) } else { quote!(#cty) };
+        let ctx = self.ctx_of(&quote!(<#arms as #root::Choice>::Ctx), field, with, own)?;
         let (read_ctx, write_ctx) = match ctx {
             Some(c) => (c.decode, c.encode),
             None => (quote!(()), quote!(())),
         };
+        let wide = quote!(#root::__private::value::Wide::wide);
         let disc = match on {
             Discriminant::Field(on) => self.env.number(owner, "#[switch]", on)?,
             Discriminant::BodyLength => match window {
-                None => quote!(((__body.len() - __at) as #i64)),
+                None => quote!(#wide(__r.remaining())),
                 Some(Len::Bytes(n)) => {
-                    let n = Literal::usize_unsuffixed(*n);
-                    quote!(#n as #i64)
+                    let n = int_as(*n, "i64");
+                    quote!(#n)
                 }
                 Some(_) => {
                     return Err(Error::Refused(format!(
@@ -102,43 +104,34 @@ impl Walk<'_> {
                 }
             },
         };
+        let arm = quote!(__r.choice::<#arms>(#disc, __depth, #read_ctx)?);
         match window {
-            None => self.parse_steps.extend(quote! {
-                let (#ident, __used) =
-                    <#cty as #root::Choice>::decode_in_stream(
-                        #disc,
-                        &__body[__at..],
-                        __depth,
-                        __origin + __at,
-                        #read_ctx,
-                    )
-                        .map_err(|__err| __err.rebased(__at))?;
-                __at += __used;
-            }),
+            None => self.parse_steps.extend(quote! { let #ident = #arm; }),
             Some(len) => {
                 let bound = match prefix {
-                    Some(p) => p.read(field, root),
+                    Some(p) => {
+                        let n = p.read(field, root);
+                        quote! { let __n = #n; }
+                    }
                     None => self.window_len(len, "switch", field)?,
                 };
-                let arm = quote! {
-                    let (__e, __used) =
-                        <#cty as #root::Choice>::decode_in_stream(#disc, __body, __depth, __origin, #read_ctx)?;
-                    __at += __used;
-                };
                 let stated = matches!(len, Len::Field { .. } | Len::Prefix { .. });
-                let window = windowed(field, stated, arm, root);
+                let window = windowed(field, stated, quote! { let __e = #arm; });
                 self.parse_steps.extend(quote! {
-                    #bound
-                    #window
-                    let #ident = __e;
+                    let #ident = {
+                        #bound
+                        #window
+                        __e
+                    };
                 });
             }
         }
-        let held = own.get(field);
+        let held = own.by_ref(field);
+        let chosen = format_ident!("__chosen_{}", field);
         let filled = match window {
             Some(Len::Bytes(n)) => {
-                let lit = Literal::i64_unsuffixed(*n as i64);
-                quote! { #root::EncodeError::agree(#field, (out.len() - __chosen) as #i64, #lit)?; }
+                let lit = int(*n);
+                quote! { #root::EncodeError::agree(#field, #wide(out.since(#chosen).len()), #lit)?; }
             }
             _ => quote!(),
         };
@@ -153,25 +146,24 @@ impl Walk<'_> {
                 if !self.writes(selects) {
                     let check = self.agree(own, field, quote!(__d), by)?;
                     agree.extend(quote! {
-                        if let #some(__d) = #root::Choice::discriminant(&#held) {
+                        if let #some(__d) = #root::Choice::discriminant(#held) {
                             #check
                         }
                     });
                 }
                 let n = number(by, &|name, want| self.written(own, name, want), root)?;
                 quote! {
-                    match #n {
-                        #some(__n) => __n,
-                        _ => return #err(#root::EncodeError::Inexact { field: #field, value: 0 }),
-                    }
+                    let #some(__stated) = #n else {
+                        return #err(#root::EncodeError::Inexact { field: #field, value: 0 });
+                    };
                 }
             }
-            Discriminant::BodyLength => quote!((out.len() - __chosen) as #i64),
+            Discriminant::BodyLength => quote! { let __stated = #wide(out.since(#chosen).len()); },
         };
         if let Some(Len::Field { by, .. }) = window {
             let sizes = |d: &Derived| matches!(d, Derived::ArmLen { of, .. } if of == field);
             if !self.writes(sizes) {
-                agree.extend(self.agree(own, field, quote!(out.len() - __chosen), by)?);
+                agree.extend(self.agree(own, field, quote!(out.since(#chosen).len()), by)?);
             }
         }
         let (reserve, stamp) = match prefix {
@@ -187,18 +179,18 @@ impl Walk<'_> {
             None => quote!(),
         };
         // A window is a stream of its own, which starts where the arm does.
-        let stream = if window.is_some() { quote!(__chosen) } else { quote!(__stream) };
+        let stream = if window.is_some() { quote!(#chosen) } else { quote!(__stream) };
         self.byte_steps.extend(quote! {
             #placed
             #reserve
-            let __chosen = out.len();
-            #root::Choice::encode_in_stream(&#held, out, #stream, #write_ctx)?;
+            let #chosen = out.len();
+            #root::Choice::encode_in_stream(#held, out, #stream, #write_ctx)?;
             #stamp
             #filled
             #agree
-            if #root::Choice::discriminant(&#held).is_none() {
-                let __stated = #stated;
-                if <#cty as #root::Choice>::defines(__stated) {
+            if #root::Choice::discriminant(#held).is_none() {
+                #stated
+                if <#arms as #root::Choice>::defines(__stated) {
                     return #err(#root::EncodeError::Claimed { field: #field, value: __stated });
                 }
             }

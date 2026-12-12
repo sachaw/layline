@@ -3,8 +3,7 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 use layline::{EncodeError, FieldCodec, Layout, Message, Overflow, U};
 use layline_core::num::{Uleb128, Vlq};
@@ -237,7 +236,7 @@ fn a_view_of_a_refusing_layout_comes_by_try_from() {
 fn random_values_are_refused_exactly_when_they_break_a_declaration() {
     let mut r = rng::Rng(0x5EED_C0DE);
     for _ in 0..10_000 {
-        let (a, b, h) = (r.next() as u8, r.next() as u8, r.next() as u8);
+        let (a, b, h) = (r.word() as u8, r.word() as u8, r.word() as u8);
         let fits = a < 8 && b < 32;
         match (Narrow { a, b }).encode() {
             Ok(wire) => {
@@ -262,7 +261,7 @@ fn random_values_are_refused_exactly_when_they_break_a_declaration() {
                 );
             }
         }
-        let n = (r.next() % 300) as usize;
+        let n = (r.word() % 300) as usize;
         match (Counted { n: 0, items: vec![7; n] }).encode() {
             Ok(wire) => {
                 assert!(n <= 255);

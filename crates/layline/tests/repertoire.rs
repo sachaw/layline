@@ -4,10 +4,8 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/text.rs"]
-mod codecs;
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::codecs;
+use layline_test_support::rng;
 
 use layline::{EncodeError, Message, ParseError};
 
@@ -71,7 +69,7 @@ fn a_character_the_encoding_lacks_is_refused_naming_the_field() {
     );
     assert_eq!(
         Callsign::decode(b"\x03Zo\xEB"),
-        Err(ParseError::Malformed { field: "name", at: 1 })
+        Err(ParseError::Malformed { field: "name", at: 3 })
     );
 
     let roster = |alias: &str, other: &str| Roster {
@@ -101,8 +99,8 @@ fn random_text_is_refused_exactly_when_ascii_has_no_bytes_for_it() {
     const ALPHABET: [char; 6] = ['a', 'Z', '0', '\u{7F}', '\u{80}', 'é'];
     let mut r = rng::Rng(0xA5C1_1000);
     for _ in 0..5_000 {
-        let len = (r.next() % 8) as usize;
-        let name: String = (0..len).map(|_| ALPHABET[(r.next() % 6) as usize]).collect();
+        let len = (r.word() % 8) as usize;
+        let name: String = (0..len).map(|_| ALPHABET[(r.word() % 6) as usize]).collect();
         let first_wide = name.chars().find(|c| !c.is_ascii());
         match (Callsign { name: name.clone() }).encode() {
             Ok(wire) => {
@@ -132,8 +130,8 @@ fn random_bytes_decode_only_as_ascii() {
                 assert_eq!(back.encode().unwrap(), wire[..used]);
             }
             Err(e) => {
-                assert!(!body.is_ascii(), "{wire:?}: {e}");
-                assert_eq!(e, ParseError::Malformed { field: "name", at: 1 });
+                let at = 1 + body.iter().position(|b| !b.is_ascii()).expect("a byte past ASCII");
+                assert_eq!(e, ParseError::Malformed { field: "name", at });
             }
         }
     }

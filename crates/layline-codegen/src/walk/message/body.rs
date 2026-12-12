@@ -1,18 +1,18 @@
 //! Decode and encode for a list of segments, shared by messages and catalogue arms.
 
-use proc_macro2::{Ident, Literal, TokenStream};
-use quote::quote;
+use proc_macro2::{Ident, TokenStream};
+use quote::{format_ident, quote};
 
 use super::Check;
 use super::checksum::Marked;
-use super::cursor::{seek_to, seek_to_stream, skip_padding, write_padding};
+use super::cursor::{seek_to, skip_padding, write_padding};
 use super::env::Env;
 use super::eval::{argument, condition, number};
 use super::patch::{Slot, arm_ident, derived_flag, derived_value, nested_in_blocks, nested_probe};
 use super::table::{Row, Rows};
 use crate::model::{Ty, split_ref};
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{
     Derived, arguments, callers, derivations, endian_arg, expressions, row, writers,
 };
@@ -20,39 +20,67 @@ use crate::{
     Absence, Count, Endian, Error, Expr, Kind, Len, Origin, Param, Presence, Root, Segment,
 };
 
-/// Where encode reads a body's values from.
-#[derive(Clone, Copy)]
-pub(super) enum Own {
-    /// `self.name`
-    Struct,
-    /// `(*name)`, from a variant pattern.
-    Arm,
+/// The fields of a variant that its encode reads. Its pattern binds these and no other.
+#[derive(Default)]
+pub(super) struct Reads(core::cell::RefCell<Vec<Ident>>);
+
+impl Reads {
+    pub(super) fn has(&self, name: &Ident) -> bool {
+        self.0.borrow().contains(name)
+    }
 }
 
-impl Own {
-    /// The value `name` refers to. A dotted name reads a field of a nested layout.
+/// Where encode reads a body's values from.
+#[derive(Clone, Copy)]
+pub(super) enum Own<'a> {
+    /// `self.name`
+    Struct,
+    /// `name`, a reference the variant's pattern binds, since the place is asked for here.
+    Arm(&'a Reads),
+    /// `name`, a reference a test of the field binds.
+    Bound,
+}
+
+impl Own<'_> {
+    /// The place `name` refers to, for a method call or a field access. A dotted name is a
+    /// field of a nested layout.
     pub(super) fn get(self, name: &str) -> TokenStream {
         let (outer, inner) = split_ref(name);
         let id = ident(outer);
-        let base = match self {
-            Own::Struct => quote!(self.#id),
-            Own::Arm => quote!((*#id)),
-        };
-        match inner {
-            None => base,
-            Some(inner) => {
-                let f = ident(inner);
-                quote!(#base.#f)
+        let inner = inner.map(ident).map(|f| quote!(.#f));
+        match self {
+            Own::Struct => quote!(self.#id #inner),
+            Own::Arm(reads) => {
+                reads.0.borrow_mut().push(id.clone());
+                quote!(#id #inner)
             }
+            Own::Bound => quote!(#id #inner),
+        }
+    }
+
+    /// The value `name` refers to, copied out.
+    pub(super) fn value(self, name: &str) -> TokenStream {
+        let place = self.get(name);
+        match (self, split_ref(name).1) {
+            (Own::Arm(_) | Own::Bound, None) => quote!(*#place),
+            _ => place,
         }
     }
 
     /// A reference to the value `name` refers to.
     pub(super) fn by_ref(self, name: &str) -> TokenStream {
-        let id = ident(name);
+        let place = self.get(name);
+        match (self, split_ref(name).1) {
+            (Own::Arm(_) | Own::Bound, None) => place,
+            _ => quote!(&#place),
+        }
+    }
+
+    /// Where the body of a test that binds its field reads from.
+    pub(super) fn bound(self) -> Self {
         match self {
-            Own::Struct => quote!(&self.#id),
-            Own::Arm => quote!(#id),
+            Own::Struct => Own::Bound,
+            arm => arm,
         }
     }
 }
@@ -177,7 +205,7 @@ pub(super) fn walk_segments(
     item: &mut Item<'_>,
     segments: &[Segment],
     tail: usize,
-    own: Own,
+    own: Own<'_>,
 ) -> Result<Walked, Error> {
     let (root, owner) = (item.root, item.name);
     let mut derived = derivations(segments);
@@ -235,7 +263,7 @@ pub(super) fn walk_segments(
     for of in &measured {
         {
             let arm = arm_ident(of);
-            let held = own.get(of);
+            let held = own.by_ref(of);
             let ctx = match segments.iter().find(|s| s.name() == Some(of.as_str())) {
                 Some(Segment::Switch { choice, with, .. }) if !with.is_empty() => {
                     let cty = crate::walk::path(choice);
@@ -246,8 +274,8 @@ pub(super) fn walk_segments(
             w.byte_steps.extend(quote! {
                 let #arm = {
                     let __mark = out.len();
-                    let __wrote = #root::Choice::encode_in_stream(&#held, out, __mark, #ctx);
-                    let __n = out.len() - __mark;
+                    let __wrote = #root::Choice::encode_in_stream(#held, out, __mark, #ctx);
+                    let __n = out.since(__mark).len();
                     out.rewind(__mark);
                     __wrote?;
                     __n
@@ -302,7 +330,7 @@ pub(super) fn walk_segments(
             )));
         };
         item.checks.push(Check {
-            tokens: nested_probe(owner, ty, outer, inner, number, root)?,
+            tokens: nested_probe(owner, ty, inner, number, root)?,
             field: field.clone(),
         });
     }
@@ -354,55 +382,27 @@ pub(super) fn walk_segments(
         w.parse_steps.extend(core::mem::take(read));
     }
     if tail < n {
-        let Prelude { err, usize, .. } = root.prelude();
-        w.parse_steps.extend(quote! {
-            let __head_at = __at;
-            let mut __tail_end = __body.len();
-        });
+        w.parse_steps.extend(quote! { let __head = __r.at(); });
         for i in (tail..n).rev() {
             let name = tail_name(&segments[i]);
             let size = &size_of[i];
             let read = core::mem::take(&mut parse_of[i]);
+            let from = format_ident!("__tail{}", i);
             w.parse_steps.extend(quote! {
-                let __n: #usize = #size;
-                let __from = match __tail_end.checked_sub(__n) {
-                    ::core::option::Option::Some(__from) if __from >= __head_at => __from,
-                    _ => {
-                        return #err(#root::ParseError::Short {
-                            need_bytes: __head_at.saturating_add(__n),
-                            got_bytes: __tail_end,
-                            at: __head_at,
-                        });
-                    }
-                };
-                __at = __from;
+                let #from = __r.tail(__head, #size)?;
                 #read
-                if __at != __tail_end {
-                    return #err(#root::ParseError::Malformed { field: #name, at: __from });
-                }
-                __tail_end = __from;
+                __r.tail_end(#from, #name)?;
             });
         }
-        w.parse_steps.extend(quote! { __at = __head_at; });
-        if point < tail {
-            w.parse_steps.extend(quote! {
-                let __whole = __body;
-                let __body = &__whole[..__tail_end];
-            });
-        }
+        w.parse_steps.extend(quote! { __r.resume(__head); });
     }
     for read in &mut parse_of[point..tail] {
         w.parse_steps.extend(core::mem::take(read));
     }
     if tail < n {
         // The body must end where the tail starts: no byte between them is unaccounted for.
-        let err = root.prelude().err;
         let name = tail_name(&segments[tail]);
-        w.parse_steps.extend(quote! {
-            if __at != __tail_end {
-                return #err(#root::ParseError::Malformed { field: #name, at: __at });
-            }
-        });
+        w.parse_steps.extend(quote! { __r.finish(#name)?; });
     }
 
     // Encode, and the declared fields, in wire order.
@@ -431,10 +431,6 @@ pub(super) fn walk_segments(
             placed.push(group);
         }
         w.rows.rows.extend(placed.into_iter().rev().flatten());
-    }
-    if tail < n && point < tail && !w.late_checks.is_empty() {
-        // A check that waited reads the whole body, the tail included.
-        w.parse_steps.extend(quote! { let __body = __whole; });
     }
     w.parse_steps.extend(w.late_checks);
     w.byte_steps.extend(w.late_stamps);
@@ -510,17 +506,14 @@ impl Walk<'_> {
         item: &mut Item<'_>,
         segments: &[Segment],
         seg: &Segment,
-        own: Own,
+        own: Own<'_>,
         last: bool,
     ) -> Result<(), Error> {
-        let (root, owner) = (self.root, self.owner);
+        let owner = self.owner;
         if let Some((at, from)) = seeks(seg) {
             let start = self.env.number(owner, "#[seek]", at)?;
             let field = super::eval::blamed(at, owner);
-            self.parse_steps.extend(match from {
-                Origin::Message => seek_to(&start, field, root),
-                Origin::Stream => seek_to_stream(&start, field, root),
-            });
+            self.parse_steps.extend(seek_to(&start, field, from));
         }
         if !matches!(seg, Segment::Block(_)) {
             for name in seg.places() {
@@ -528,10 +521,13 @@ impl Walk<'_> {
             }
         }
         // A placed record pads inside its own window.
-        let padded = seg.align().filter(|_| !matches!(seg, Segment::Placed { .. }));
-        if padded.is_some() {
-            self.parse_steps.extend(quote! { let __pad_from = __at; });
-            self.byte_steps.extend(quote! { let __pad_from = out.len(); });
+        let padded = seg
+            .align()
+            .filter(|_| !matches!(seg, Segment::Placed { .. }))
+            .map(|align| (align, format_ident!("__pad_{}", seg.name().unwrap_or("block"))));
+        if let Some((_, pad)) = &padded {
+            self.parse_steps.extend(quote! { let #pad = __r.at(); });
+            self.byte_steps.extend(quote! { let #pad = out.len(); });
         }
         match seg {
             Segment::Block(_) => self.block(item, own, seg)?,
@@ -548,9 +544,9 @@ impl Walk<'_> {
                 self.marked.end(name, &mut self.parse_steps, &mut self.byte_steps);
             }
         }
-        if let Some(align) = padded {
-            self.parse_steps.extend(skip_padding(align, root));
-            self.byte_steps.extend(write_padding(align));
+        if let Some((align, pad)) = &padded {
+            self.parse_steps.extend(skip_padding(pad, *align));
+            self.byte_steps.extend(write_padding(&quote!(#pad), *align));
         }
         if let (Some(align), Some(name)) = (seg.align(), seg.name()) {
             self.rows.advance(None);
@@ -562,18 +558,13 @@ impl Walk<'_> {
             self.rows.push(row);
         }
         self.rows.advance(seg.fixed_bits());
-        self.parse_steps.extend(quote! {
-            if __at > __hi {
-                __hi = __at;
-            }
-        });
         Ok(())
     }
 
     /// The byte size of a tail segment, from what decode has read: its own width, or a count or
     /// length over later tail fields, earlier fields and parameters, and zero when it is absent.
     fn tail_size(&self, seg: &Segment) -> Result<TokenStream, Error> {
-        let (root, owner) = (self.root, self.owner);
+        let owner = self.owner;
         let refuse = || {
             Error::Refused(format!(
                 "{owner}: tail field `{}` reads its own size from the wire, and decode must know \
@@ -581,12 +572,17 @@ impl Walk<'_> {
                 tail_name(seg)
             ))
         };
-        let bytes = |bits: u64| Literal::usize_unsuffixed((bits / 8) as usize);
+        let bytes = |bits: u64| int((bits / 8) as usize);
         let gated = |when: Option<&Presence>, size: TokenStream| -> Result<TokenStream, Error> {
             Ok(match when {
                 Some(Presence::When(e)) => {
                     let present = self.env.condition(owner, "#[when]", e)?;
-                    quote!(if #present { #size } else { 0 })
+                    // One byte when present is the condition as a number.
+                    if size.to_string() == "1" {
+                        quote!(::core::primitive::usize::from(#present))
+                    } else {
+                        quote!(if #present { #size } else { 0 })
+                    }
                 }
                 Some(_) => return Err(refuse()),
                 None => size,
@@ -605,7 +601,7 @@ impl Walk<'_> {
             Segment::Repeat { count, element, when, at: None, .. } => {
                 let size = match count {
                     Count::Window(Len::Bytes(k)) => {
-                        let k = Literal::usize_unsuffixed(*k);
+                        let k = int(*k);
                         quote!(#k)
                     }
                     Count::Window(Len::Field { by, .. }) => self.env.size(owner, "#[len]", by)?,
@@ -613,11 +609,7 @@ impl Walk<'_> {
                         let each = bytes(element.bits().ok_or_else(refuse)?);
                         let count = self.env.size(owner, "#[count]", by)?;
                         let field = tail_name(seg);
-                        quote! {
-                            #count.checked_mul(#each).ok_or(
-                                #root::ParseError::Malformed { field: #field, at: __tail_end },
-                            )?
-                        }
+                        quote!(__r.run(#count, #each, #field)?)
                     }
                     _ => return Err(refuse()),
                 };
@@ -625,7 +617,7 @@ impl Walk<'_> {
             }
             Segment::Value { kind: Kind::Text { len, .. }, .. } => match len {
                 Len::Bytes(k) => {
-                    let k = Literal::usize_unsuffixed(*k);
+                    let k = int(*k);
                     Ok(quote!(#k))
                 }
                 Len::Field { by, .. } => self.env.size(owner, "#[len]", by),
@@ -648,18 +640,17 @@ fn seeks(seg: &Segment) -> Option<(&Expr, Origin)> {
     }
 }
 
-/// Whether encode must clone a value into its hidden layout. Nested layouts are not `Copy`.
-pub(super) fn needs_clone(kind: &Kind) -> bool {
+/// Whether a hidden block borrows the value it encodes: a nested layout.
+pub(super) fn nests(kind: &Kind) -> bool {
     matches!(kind, Kind::NestedArray { .. } | Kind::Nested { .. })
 }
 
 impl Walk<'_> {
     /// The position of the next byte, counted from this body's first byte or the stream's.
     pub(super) fn here_from(&self, from: Origin) -> TokenStream {
-        let i64 = self.root.prelude().i64;
         match from {
-            Origin::Message => quote!((out.len() - __base) as #i64),
-            Origin::Stream => quote!((out.len() - __stream) as #i64),
+            Origin::Message => quote!(out.since(__base).len()),
+            Origin::Stream => quote!(out.since(__stream).len()),
         }
     }
 
@@ -674,7 +665,7 @@ impl Walk<'_> {
     /// the value holds it. Refuses a field encode fills in only after a later segment.
     pub(super) fn written(
         &self,
-        own: Own,
+        own: Own<'_>,
         name: &str,
         want: Ty,
     ) -> Result<(TokenStream, Ty), Error> {
@@ -682,7 +673,7 @@ impl Walk<'_> {
         let ty = self.env.ty(name).unwrap_or(want);
         let held = if self.is_param(name) {
             let id = ident(name);
-            quote!(__ctx.#id)
+            quote!(&__ctx.#id)
         } else if let Some((_, d)) = self.derived.iter().find(|(f, _)| f == name) {
             if let Some((_, of)) = d.reserves() {
                 // A collection's number is stamped by the time a later segment checks.
@@ -711,35 +702,33 @@ impl Walk<'_> {
             }
             return Ok((derived_value(d, own, name, root)?, Ty::Int));
         } else {
-            own.get(name)
+            own.by_ref(name)
         };
         Ok(match ty {
-            Ty::Int => (quote!(#root::WireInt::to_i64(&#held)), Ty::Int),
-            Ty::Bool => (quote!(#root::__private::WireFlag::to_flag(&#held)), Ty::Bool),
-            Ty::Real => (quote!(#root::__private::value::real::Real::real(&#held)), Ty::Real),
+            Ty::Int => (quote!(#root::WireInt::to_i64(#held)), Ty::Int),
+            Ty::Bool => (quote!(#root::__private::WireFlag::to_flag(#held)), Ty::Bool),
+            Ty::Real => (quote!(#root::__private::value::real::Real::real(#held)), Ty::Real),
         })
     }
 
     /// A condition the value must satisfy: decode refuses a body that breaks it, and encode a
     /// value that does.
-    fn valid(&mut self, own: Own, field: &str, holds: &Expr) -> Result<(), Error> {
+    fn valid(&mut self, own: Own<'_>, field: &str, holds: &Expr) -> Result<(), Error> {
         let Prelude { err, some, .. } = self.root.prelude();
         let root = self.root;
         let read = self.env.condition(self.owner, "#[valid]", holds)?;
         self.parse_steps.extend(quote! {
             if !#read {
-                return #err(#root::ParseError::Malformed { field: #field, at: __at });
+                return #err(__r.malformed(#field));
             }
         });
         let stated = condition(holds, &|name, want| self.written(own, name, want), root)?;
         self.byte_steps.extend(quote! {
-            match #stated {
-                #some(__holds) => #root::EncodeError::agree(
-                    #field,
-                    ::core::primitive::i64::from(__holds),
-                    1,
-                )?,
-                _ => return #err(#root::EncodeError::Inexact { field: #field, value: 0 }),
+            {
+                let #some(__holds) = #stated else {
+                    return #err(#root::EncodeError::Inexact { field: #field, value: 0 });
+                };
+                #root::EncodeError::agree(#field, ::core::primitive::i64::from(__holds), 1)?;
             }
         });
         Ok(())
@@ -756,7 +745,7 @@ impl Walk<'_> {
     /// encode writes them: `Mismatch` naming `field`, or `Inexact` where `e` has no number.
     pub(super) fn agree(
         &self,
-        own: Own,
+        own: Own<'_>,
         field: &str,
         value: TokenStream,
         e: &Expr,
@@ -767,10 +756,10 @@ impl Walk<'_> {
         Ok(quote! {
             {
                 let __value = #root::__private::value::Wide::wide(#value);
-                match #stated {
-                    #some(__stated) => #root::EncodeError::agree(#field, __value, __stated)?,
-                    _ => return #err(#root::EncodeError::Inexact { field: #field, value: __value }),
-                }
+                let #some(__stated) = #stated else {
+                    return #err(#root::EncodeError::Inexact { field: #field, value: __value });
+                };
+                #root::EncodeError::agree(#field, __value, __stated)?;
             }
         })
     }
@@ -785,7 +774,7 @@ impl Walk<'_> {
         let owner = self.owner;
         match len {
             Len::Bytes(n) => {
-                let lit = Literal::usize_unsuffixed(*n);
+                let lit = int(*n);
                 Ok(quote! { let __n = #lit; })
             }
             Len::Field { by, cap, .. } => self.env.size_n(owner, "#[len]", by, *cap),

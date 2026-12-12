@@ -1,15 +1,16 @@
 //! Checksums: the positions a range needs, the decode check, and the encode stamp.
 
-use proc_macro2::{Literal, TokenStream};
+use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use super::body::{Bind, Item, Own, Walk};
-use super::cursor::read_layout;
 use super::patch::{Slot, SlotWrite, derived_value, fill_reserved};
 use super::table::Row;
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
-use crate::walk::{SlotOf, back_patched, doc_attr, hidden_block, row, scalar_ty};
+use crate::walk::tokens::{ident, int};
+use crate::walk::{
+    SlotOf, back_patched, block_decode, block_encode, doc_attr, hidden_block, row, scalar_ty,
+};
 use crate::{CoverFrom, CoverTo, Coverage, Error, Field, Kind, Root, Segment};
 
 impl Coverage {
@@ -112,14 +113,14 @@ impl Marks {
 fn out_slices(runs: &[Run]) -> Vec<TokenStream> {
     runs.iter()
         .map(|(from, to)| match to {
-            Some(to) => quote!(&out.written()[#from..#to]),
-            None => quote!(&out.written()[#from..]),
+            Some(to) => quote!(out.span(#from, #to)),
+            None => quote!(out.since(#from)),
         })
         .collect()
 }
 
 /// The runs as slices of decode's input: the `let`s and the names they bind.
-fn body_slices(runs: &[Run], field: &str, root: &Root) -> (TokenStream, Vec<TokenStream>) {
+fn body_slices(runs: &[Run], field: &str) -> (TokenStream, Vec<TokenStream>) {
     let mut lets = TokenStream::new();
     let mut names = Vec::new();
     for (i, (from, to)) in runs.iter().enumerate() {
@@ -128,16 +129,11 @@ fn body_slices(runs: &[Run], field: &str, root: &Root) -> (TokenStream, Vec<Toke
         } else {
             format_ident!("__covered{}", i)
         };
-        let range = match to {
-            Some(to) => quote!(#from..#to),
-            None => quote!(#from..),
+        let span = match to {
+            Some(to) => quote!(__r.span(#from, #to, #field)?),
+            None => quote!(__r.span_from(#from, #field)?),
         };
-        lets.extend(quote! {
-            let #name = __body.get(#range).ok_or(#root::ParseError::Malformed {
-                field: #field,
-                at: #from,
-            })?;
-        });
+        lets.extend(quote! { let #name = #span; });
         names.push(quote!(#name));
     }
     (lets, names)
@@ -235,7 +231,7 @@ fn bind(
     }
     let decode = format_ident!("{}{}", decode, name);
     let encode = format_ident!("{}{}", encode, name);
-    parse.extend(quote! { let #decode = __at; });
+    parse.extend(quote! { let #decode = __r.at(); });
     bytes.extend(quote! { let #encode = out.len(); });
 }
 
@@ -243,21 +239,10 @@ fn position_in(segments: &[Segment], row: &str) -> Option<usize> {
     segments.iter().flat_map(Segment::places).position(|p| p == row)
 }
 
-/// Assert at compile time that the algorithm's output fits the field's type.
-fn checksum_fits(
-    owner: &str,
-    field: &str,
-    algorithm: &syn::Path,
-    ty: &TokenStream,
-    root: &Root,
-) -> TokenStream {
-    let assert = format_ident!("__layline_checksum_fits_{}_{}", owner, field);
+/// Require the algorithm's output to fit the field's type.
+fn checksum_fits(algorithm: &syn::Path, ty: &TokenStream, root: &Root) -> TokenStream {
     quote! {
-        const _: () = {
-            #[allow(non_snake_case)]
-            fn #assert<A: #root::__private::ChecksumFits<T>, T>() {}
-            let _ = #assert::<#algorithm, #ty>;
-        };
+        const _: () = #root::__private::must::checksum_fits::<#algorithm, #ty>();
     }
 }
 
@@ -266,7 +251,7 @@ impl Walk<'_> {
         &mut self,
         item: &mut Item<'_>,
         segments: &[Segment],
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
     ) -> Result<(), Error> {
         let Prelude { err, .. } = self.root.prelude();
@@ -282,7 +267,7 @@ impl Walk<'_> {
                 "{owner}: checksum field `{field}` is {bits} bits. Use a whole-byte integer type"
             )));
         }
-        let len = Literal::usize_unsuffixed((bits / 8) as usize);
+        let len = int((bits / 8) as usize);
         let algo: syn::Path = syn::parse_str(algorithm).map_err(|_| {
             Error::Refused(format!("{owner}: checksum `{algorithm}` is not a valid type path"))
         })?;
@@ -293,15 +278,9 @@ impl Walk<'_> {
 
         let sub = format_ident!("__{}Ck{}", self.owner, item.ck_n);
         item.ck_n += 1;
-        item.items.extend(hidden_block(
-            root,
-            &sub,
-            &len,
-            &self.endian,
-            quote! { pub #ident: #ty, },
-        ));
-        item.items.extend(checksum_fits(self.owner, field, &algo, &ty, root));
-        item.via.push(quote!(<#sub as #root::Layout>::ENCODE_FALLIBLE));
+        item.items.extend(hidden_block(root, &sub, &len, &self.endian, quote! { #ident: #ty, }));
+        item.items.extend(checksum_fits(&algo, &ty, root));
+        item.via.push(quote!(<#sub as #root::__private::Block>::ENCODE_FALLIBLE));
         let order = |row: &str| position_in(segments, row);
         let excludes_self = over.excises(field, order);
         self.rows.push(
@@ -324,13 +303,13 @@ impl Walk<'_> {
         };
         let forward = over.runs_past(field, order);
         let late = forward || over.covers_a_later_patch(field, order, &back_patched(segments));
-        let read = read_layout(&format_ident!("__ck"), &sub, &len, root);
+        let decode = block_decode(root, &sub);
         let read = quote! {
-            #read
-            let #ident = __ck.#ident;
+            let #ident = __r.read(#len, #decode)?.#ident;
         };
+        let to = format_ident!("__ck_to_{}", field);
         let verify = |runs: &[Run]| {
-            let (lets, names) = body_slices(runs, field, root);
+            let (lets, names) = body_slices(runs, field);
             let want = check_value(&algo, &names, root);
             quote! {
                 {
@@ -350,24 +329,23 @@ impl Walk<'_> {
         if forward {
             let hole = excludes_self.then(|| {
                 let at = format_ident!("__at_{}", field);
-                (quote!(#at), Some(quote!(#at + #len)))
+                (quote!(#at), Some(quote!(#at.saturating_add(#len))))
             });
             self.parse_steps.extend(read);
             self.late_checks.extend(verify(&Marks::decode().runs(over, None, hole)));
         } else if self.in_tail {
             // Decode reads the tail before the bytes it covers, so the check waits for them.
-            let to = format_ident!("__ck_to_{}", field);
             let runs = Marks::decode().runs(over, Some(quote!(#to)), None);
             self.parse_steps.extend(quote! {
-                let #to = __at;
+                let #to = __r.at();
                 #read
             });
             self.late_checks.extend(verify(&runs));
         } else {
-            let runs = Marks::decode().runs(over, Some(quote!(__ck_to)), None);
+            let runs = Marks::decode().runs(over, Some(quote!(#to)), None);
             let check = verify(&runs);
             self.parse_steps.extend(quote! {
-                let __ck_to = __at;
+                let #to = __r.at();
                 #read
                 #check
             });
@@ -375,10 +353,12 @@ impl Walk<'_> {
 
         if late {
             let mark = format_ident!("__out_{}", field);
+            let bytes = block_encode(root, &sub, &[quote!(0)]);
             self.byte_steps.extend(quote! {
-                out.push(&#sub { #ident: 0 }.encode_in::<__O>()?)?;
+                out.push(&#bytes)?;
             });
-            let hole = excludes_self.then(|| (quote!(#mark), Some(quote!(#mark + #len))));
+            let hole =
+                excludes_self.then(|| (quote!(#mark), Some(quote!(#mark.saturating_add(#len)))));
             let runs = Marks::encode().runs(over, Some(quote!(#mark)), hole);
             let value = check_value(&algo, &out_slices(&runs), root);
             let slot = Slot {
@@ -386,10 +366,9 @@ impl Walk<'_> {
                 of: SlotOf::Position,
                 mark,
                 width_bytes: (bits / 8) as usize,
-                write: SlotWrite::Check { sub: sub.clone(), field: ident.clone(), ty: ty.clone() },
+                write: SlotWrite::Check { sub: sub.clone(), ty: ty.clone() },
             };
             self.late_stamps.extend(fill_reserved(
-                self.owner,
                 &slot,
                 field,
                 &quote!(#root::WireInt::to_i64(&#value)),
@@ -397,11 +376,9 @@ impl Walk<'_> {
             ));
         } else {
             let n = derived_value(d, own, field, root)?;
+            let bytes = block_encode(root, &sub, &[quote!(<#ty as #root::WireInt>::from_i64(#n))]);
             self.byte_steps.extend(quote! {
-                {
-                    let __ck = <#ty as #root::WireInt>::from_i64(#n);
-                    out.push(&#sub { #ident: __ck }.encode_in::<__O>()?)?;
-                }
+                out.push(&#bytes)?;
             });
         }
         Ok(())

@@ -1,27 +1,29 @@
 //! A block of fixed fields, read and written through a hidden layout.
 
-use proc_macro2::{Ident, Literal, TokenStream};
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
-use super::body::{Bind, Item, Own, Walk, needs_clone};
+use super::body::{Bind, Item, Own, Walk, nests};
 use super::cursor::read_layout;
 use super::patch::{
-    Slot, SlotWrite, Target, derived_flag, derived_value, fits, mask_tokens, nested_accessors,
-    placeholder, slot_ident,
+    Slot, SlotWrite, Target, derived_flag, derived_value, fits, mask_tokens, placeholder,
+    slot_ident,
 };
 use super::table::Row;
 use crate::model::split_ref;
-use crate::walk::tokens::ident;
-use crate::walk::{Derived, block_field, emit_message_field, hidden_block, kind_ty, row};
+use crate::walk::tokens::{ident, int};
+use crate::walk::{
+    Derived, block_encode, block_field, emit_message_field, hidden_block, kind_ty, row,
+};
 use crate::{Error, Kind, Scalar, Segment};
 
-/// `let <slot> = __block + <byte>;`, omitting `+ 0` to avoid `clippy::identity_op` in user code.
-fn in_block(slot: &Ident, byte: u64) -> TokenStream {
+/// `let <slot> = ..;`: the position `byte` bytes into the block that began at `block`.
+fn in_block(slot: &Ident, block: &Ident, byte: u64) -> TokenStream {
     if byte == 0 {
-        quote! { let #slot = __block; }
+        quote! { let #slot = #block; }
     } else {
-        let pos = Literal::u64_unsuffixed(byte);
-        quote! { let #slot = __block + #pos; }
+        let pos = int(byte);
+        quote! { let #slot = #block.saturating_add(#pos); }
     }
 }
 
@@ -29,12 +31,13 @@ impl Walk<'_> {
     pub(super) fn block(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
     ) -> Result<(), Error> {
         let (root, owner) = (self.root, self.owner);
         let Segment::Block(fields) = seg else { unreachable!("just matched") };
         let sub = format_ident!("__{}Block{}", owner, item.block_n);
+        let block = format_ident!("__block{}", item.block_n);
         item.block_n += 1;
         let total: u64 = fields.iter().map(|f| f.kind.width()).sum();
         if !total.is_multiple_of(8) {
@@ -42,7 +45,7 @@ impl Walk<'_> {
                 "{owner}: block does not end on a byte boundary. Pad it to a whole byte"
             )));
         }
-        let len = Literal::usize_unsuffixed((total / 8) as usize);
+        let len = int((total / 8) as usize);
         self.rows.push(Row::new(&sub.to_string(), row::Span::Fixed(total)).table(
             &sub,
             fields,
@@ -51,7 +54,7 @@ impl Walk<'_> {
         ));
         let decls = fields.iter().map(|f| block_field(f, root));
         item.items.extend(hidden_block(root, &sub, &len, &self.endian, quote! { #(#decls)* }));
-        item.via.push(quote!(<#sub as #root::Layout>::ENCODE_FALLIBLE));
+        item.via.push(quote!(<#sub as #root::__private::Block>::ENCODE_FALLIBLE));
         for f in fields {
             self.public_fields.extend(emit_message_field(f, false, root, &self.skip));
         }
@@ -59,7 +62,7 @@ impl Walk<'_> {
         let mut reserve = TokenStream::new();
         let mut rebuild = TokenStream::new();
         let mut at_marks = TokenStream::new();
-        let mut locals: Vec<(String, Ident, bool)> = Vec::new();
+        let mut locals: Vec<(String, Ident)> = Vec::new();
         let mut bit_at = 0u64;
         for f in fields {
             let inside: Vec<(&str, &Derived)> = self
@@ -100,15 +103,14 @@ impl Walk<'_> {
                         }
                         let dotted = format!("{}.{inner}", f.name);
                         let n = derived_value(d, own, &dotted, root)?;
-                        let (get, get_mut) = nested_accessors(owner, &f.name, inner);
                         let into =
-                            Target::Nested { get: quote!(#get(&__h)), child: &child, name: inner };
+                            Target::Nested { get: quote!(&__h.#id), child: &child, name: inner };
                         let fits = fits(into, &quote!(__v), &dotted, root);
                         Ok(quote! {
                             {
                                 let __v = #n;
                                 #fits
-                                *#get_mut(&mut __h) = #root::WireInt::from_i64(__v);
+                                __h.#id = #root::WireInt::from_i64(__v);
                             }
                         })
                     })
@@ -126,12 +128,10 @@ impl Walk<'_> {
                         __h
                     };
                 });
-                let mut held_after = false;
                 for (inner, d) in &inside {
                     let Some((which, of)) = d.reserves() else { continue };
-                    held_after = true;
                     let slot = slot_ident(which, of);
-                    reserve.extend(in_block(&slot, bit_at / 8));
+                    reserve.extend(in_block(&slot, &block, bit_at / 8));
                     self.slots.push(Slot {
                         coll: String::from(of),
                         of: which,
@@ -140,12 +140,11 @@ impl Walk<'_> {
                         write: SlotWrite::Nested {
                             value: local.clone(),
                             ty: child.clone(),
-                            outer: f.name.clone(),
                             name: String::from(*inner),
                         },
                     });
                 }
-                locals.push((f.name.clone(), local, held_after));
+                locals.push((f.name.clone(), local));
             }
             if let Some((which, of)) = self
                 .derived
@@ -164,7 +163,7 @@ impl Walk<'_> {
                     )));
                 }
                 let slot = slot_ident(which, of);
-                reserve.extend(in_block(&slot, bit_at / 8));
+                reserve.extend(in_block(&slot, &block, bit_at / 8));
                 self.slots.push(Slot {
                     coll: String::from(of),
                     of: which,
@@ -195,14 +194,9 @@ impl Walk<'_> {
                 }
                 let decode = format_ident!("{}{}", decode, f.name);
                 let encode = format_ident!("{}{}", encode, f.name);
-                at_marks.extend(match bit / 8 {
-                    0 => quote! { let #decode = __at; },
-                    byte => {
-                        let pos = Literal::u64_unsuffixed(byte);
-                        quote! { let #decode = __at + #pos; }
-                    }
-                });
-                reserve.extend(in_block(&encode, bit / 8));
+                let pos = int(bit / 8);
+                at_marks.extend(quote! { let #decode = __r.ahead(#pos); });
+                reserve.extend(in_block(&encode, &block, bit / 8));
             }
             bit_at += f.kind.width();
         }
@@ -231,7 +225,7 @@ impl Walk<'_> {
                 let name = f.name.as_str();
                 self.parse_steps.extend(quote! {
                     if #root::WireInt::to_i64(&#sub_var.#fname) & !(#(#masks)|*) != 0 {
-                        return #err(#root::ParseError::Malformed { field: #name, at: __at });
+                        return #err(__r.malformed(#name));
                     }
                 });
             }
@@ -246,41 +240,39 @@ impl Walk<'_> {
             }
         }
         let inits = fields.iter().map(|f| -> Result<TokenStream, Error> {
-            let fname = ident(&f.name);
             let ty = kind_ty(&f.kind, root);
-            if let Some((_, local, held_after)) = locals.iter().find(|(n, ..)| *n == f.name) {
-                let take = if *held_after { quote!(.clone()) } else { quote!() };
-                return Ok(quote! { #fname: #local #take, });
+            if let Some((_, local)) = locals.iter().find(|(n, _)| *n == f.name) {
+                return Ok(quote!(&#local));
             }
             Ok(match self.derived.iter().find(|(df, _)| df == &f.name).map(|(_, d)| d) {
                 Some(d) => match derived_flag(d, own) {
-                    Some(present) => quote! {
-                        #fname: <#ty as #root::__private::WireFlag>::from_flag(#present),
-                    },
+                    Some(present) => {
+                        quote!(<#ty as #root::__private::WireFlag>::from_flag(#present))
+                    }
                     // Written after its segment, as that segment's stamp worked it out.
                     None if d.reserves().is_some_and(|(_, of)| self.follows(&f.name, of)) => {
                         let wrote = super::patch::wrote_ident(&f.name);
                         let fits = fits(Target::Field(&ty, 0), &quote!(#wrote), &f.name, root);
                         quote! {
-                            #fname: {
+                            {
                                 #fits
                                 <#ty as #root::WireInt>::from_i64(#wrote)
-                            },
+                            }
                         }
                     }
                     // Stamped later, and range-checked then.
                     None if d.reserves().is_some() => {
                         let held = placeholder(f.range);
-                        quote! { #fname: <#ty as #root::WireInt>::from_i64(#held), }
+                        quote!(<#ty as #root::WireInt>::from_i64(#held))
                     }
                     None => {
                         let n = derived_value(d, own, &f.name, root)?;
                         let fits = fits(Target::Field(&ty, 0), &n, &f.name, root);
                         quote! {
-                            #fname: {
+                            {
                                 #fits
                                 <#ty as #root::WireInt>::from_i64(#n)
-                            },
+                            }
                         }
                     }
                 },
@@ -290,23 +282,20 @@ impl Walk<'_> {
                         f.name
                     )));
                 }
-                None => {
-                    let clone = if needs_clone(&f.kind) { quote!(.clone()) } else { quote!() };
-                    let held = own.get(&f.name);
-                    quote! { #fname: #held #clone, }
-                }
+                None if nests(&f.kind) => own.by_ref(&f.name),
+                None => own.value(&f.name),
             })
         });
-        let inits = inits.collect::<Result<Vec<_>, Error>>()?;
+        let bytes = block_encode(root, &sub, &inits.collect::<Result<Vec<_>, Error>>()?);
         let mark = if reserve.is_empty() {
             quote!()
         } else {
-            quote! { let __block = out.len(); }
+            quote! { let #block = out.len(); }
         };
         self.byte_steps.extend(quote! {
             #mark
             #rebuild
-            out.push(&#sub { #(#inits)* }.encode_in::<__O>()?)?;
+            out.push(&#bytes)?;
             #reserve
         });
         Ok(())

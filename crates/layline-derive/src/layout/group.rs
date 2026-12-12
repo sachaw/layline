@@ -1,12 +1,15 @@
 //! `#[derive(FieldCodec)]` on a struct of `#[bits(N)]` fields: a bit group narrower than a layout.
 
-use proc_macro2::{Literal, Span, TokenStream};
+use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 
 use layline_codegen::{BitOrder, Root};
 
-use super::access::{fits_check, refuses_width, sign_extend};
+use super::access::{
+    field_bits, fits_check, hex, placed, refuses_width, resize, signed_raw, win_ty,
+};
 use super::declared::reading_of;
+use super::emit::{const_arg, must_use};
 use super::field::word_field;
 use super::{Packed, Reading};
 
@@ -90,22 +93,14 @@ pub fn group_codec(
         let p =
             Packed { ty: f.ty, reading: reading_of(&f.kind), bits: f.bits, bits_span: f.bits_span };
         let (name, ty, width) = (&f.ident, &p.ty, p.bits);
-        let mask = (width < 64).then(|| Literal::u64_suffixed((1u64 << width) - 1));
-        let start_lit = Literal::u32_unsuffixed(start);
+        let mask = (width < 64).then(|| hex((1u128 << width) - 1, "u64"));
 
-        let mut raw = quote!(raw);
-        if start != 0 {
-            raw = quote! { (#raw >> #start_lit) };
-        }
-        if let Some(mask) = &mask
-            && start + width < 64
-        {
-            raw = quote! { (#raw & #mask) };
-        }
+        let raw = field_bits(quote!(raw), start, mask.clone().filter(|_| start + width < 64));
         let read = match p.reading {
-            Reading::Uint(64) => raw,
-            Reading::Uint(_) => quote! { #raw as #ty },
-            Reading::Int => sign_extend(raw, width, ty),
+            Reading::Uint(prim) => resize(raw, 64, prim, root),
+            Reading::Int => {
+                quote! { <#ty as #root::__private::value::Raw>::from_raw(#raw, #width) }
+            }
             Reading::Bool | Reading::Codec => quote! { <#ty as #root::FieldCodec>::from_raw(#raw) },
             Reading::Native(_) => unreachable!("a bit field is never native"),
         };
@@ -125,23 +120,15 @@ pub fn group_codec(
         }
         own |= !keys.truncate && refuses_width(&p);
         let raw = match p.reading {
-            Reading::Uint(64) => quote! { #value },
-            Reading::Uint(_) => quote! { #value as ::core::primitive::u64 },
-            Reading::Int => quote! { (#value as ::core::primitive::i64) as ::core::primitive::u64 },
+            Reading::Uint(prim) => resize(value.clone(), prim, 64, root),
+            Reading::Int => signed_raw(&value, ty),
             Reading::Bool | Reading::Codec => {
                 quote! { <#ty as #root::FieldCodec>::to_raw(&#value) }
             }
             Reading::Native(_) => unreachable!("a bit field is never native"),
         };
-        let masked = match &mask {
-            Some(mask) => quote! { ((#raw) & #mask) },
-            None => quote! { (#raw) },
-        };
-        writes.push(if start == 0 {
-            quote! { __bits |= #masked; }
-        } else {
-            quote! { __bits |= #masked << #start_lit; }
-        });
+        let placed = placed(raw, mask, start);
+        writes.push(quote! { __bits |= #placed; });
 
         if p.reading == Reading::Codec {
             let msg = crate::check::assert_msg(format!(
@@ -155,21 +142,15 @@ pub fn group_codec(
         }
     }
 
-    let reg = match bits {
-        0..=8 => "u8",
-        9..=16 => "u16",
-        17..=32 => "u32",
-        _ => "u64",
+    let width = match bits {
+        0..=8 => 8,
+        9..=16 => 16,
+        17..=32 => 32,
+        _ => 64,
     };
-    let word = syn::Ident::new(reg, Span::call_site());
-    let (widen, narrow) = if reg == "u64" {
-        (quote!(bits), quote!(<Self as #root::FieldCodec>::to_raw(self)))
-    } else {
-        (
-            quote!(::core::primitive::u64::from(bits)),
-            quote!(<Self as #root::FieldCodec>::to_raw(self) as ::core::primitive::#word),
-        )
-    };
+    let word = win_ty(width as usize / 8);
+    let widen = resize(quote!(bits), width, 64, root);
+    let narrow = resize(quote!(<Self as #root::FieldCodec>::to_raw(self)), 64, width, root);
     let from_doc = format!(
         "Decode from the low {bits} bits of `bits`. Higher bits are not part of the group, and \
          are ignored."
@@ -186,10 +167,15 @@ pub fn group_codec(
         )
     };
     let (to_ret, to_body, must_use) = if plain {
-        (quote!(::core::primitive::#word), narrow.clone(), quote!(#[must_use]))
+        (quote!(::core::primitive::#word), narrow, quote!(#[must_use]))
     } else {
-        let narrowed =
-            if reg == "u64" { quote!(__raw) } else { quote!(__raw as ::core::primitive::#word) };
+        let tried = quote!(<Self as #root::FieldCodec>::try_raw(self));
+        let narrowed = if width == 64 {
+            tried
+        } else {
+            quote!(#tried.map(#root::__private::value::Low::<::core::primitive::#word>::low))
+        };
+        let known = const_arg(&fallible);
         (
             layline_codegen::__derive::signatures(
                 &fallible,
@@ -198,13 +184,11 @@ pub fn group_codec(
             )
             .1,
             quote! {
-                <#root::__private::Fallibility<{ #fallible }> as #root::__private::Encodes<
+                <#root::__private::Fallibility<#known> as #root::__private::Encodes<
                     ::core::primitive::#word,
-                >>::finish(
-                    <Self as #root::FieldCodec>::try_raw(self).map(|__raw| #narrowed),
-                )
+                >>::finish(#narrowed)
             },
-            quote!(),
+            must_use(&fallible, "the bits, or why the value has none"),
         )
     };
     let try_raw = (!plain).then(|| {

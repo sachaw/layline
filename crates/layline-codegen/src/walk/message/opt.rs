@@ -1,25 +1,27 @@
 //! Optional fields.
 
-use proc_macro2::{Literal, TokenStream};
+use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-use super::body::{Bind, Item, Own, Walk, needs_clone};
-use super::cursor::read_layout;
+use super::body::{Bind, Item, Own, Walk, nests};
 use super::eval::condition;
 use super::prefix::{Prefix, flag};
 use super::refuse::held_refusal;
 use super::table::{Row, deferred_type, span_of_kind};
 use super::value::{value_read, value_write};
 use crate::root::Prelude;
-use crate::walk::tokens::ident;
-use crate::walk::{Derived, block_field, emit_message_field, hidden_block, kind_ty, row};
+use crate::walk::tokens::{ident, int};
+use crate::walk::{
+    Derived, block_decode, block_encode, block_field, emit_message_field, hidden_block, kind_ty,
+    row,
+};
 use crate::{Error, Kind, Presence, Segment};
 
 impl Walk<'_> {
     pub(super) fn opt(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         seg: &Segment,
         last: bool,
     ) -> Result<(), Error> {
@@ -37,8 +39,8 @@ impl Walk<'_> {
 
         let present = match when {
             Presence::Remaining => {
-                let need = Literal::usize_unsuffixed(f.kind.width() as usize / 8);
-                quote!(__body.len().saturating_sub(__at) >= #need)
+                let need = int(f.kind.width() as usize / 8);
+                quote!(__r.remaining() >= #need)
             }
             other => self.presence_read(other, &f.name)?,
         };
@@ -59,19 +61,13 @@ impl Walk<'_> {
             }
             let sub = format_ident!("__{}Opt{}", owner, item.opt_n);
             item.opt_n += 1;
-            let len = Literal::usize_unsuffixed((bits / 8) as usize);
+            let len = int((bits / 8) as usize);
             item.items.extend(hidden_block(root, &sub, &len, &self.endian, block_field(f, root)));
-            item.via.push(quote!(<#sub as #root::Layout>::ENCODE_FALLIBLE));
+            item.via.push(quote!(<#sub as #root::__private::Block>::ENCODE_FALLIBLE));
             row = row.table(&sub, core::slice::from_ref(f), bits, item.endian);
-            let take = if needs_clone(&f.kind) { quote!(__v.clone()) } else { quote!(*__v) };
-            let read = read_layout(&format_ident!("__o"), &sub, &len, root);
-            (
-                quote! {
-                    #read
-                    #some(__o.#ident)
-                },
-                quote! { out.push(&#sub { #ident: #take }.encode_in::<__O>()?)?; },
-            )
+            let take = if nests(&f.kind) { quote!(__v) } else { quote!(*__v) };
+            let (decode, bytes) = (block_decode(root, &sub), block_encode(root, &sub, &[take]));
+            (quote!(#some(__r.read(#len, #decode)?.#ident)), quote! { out.push(&#bytes)?; })
         } else {
             item.hold(held_refusal(&f.kind, owner, root));
             let ctx = self.with_ctx(&f.kind, &f.name, own)?;
@@ -86,7 +82,14 @@ impl Walk<'_> {
             }
             (
                 quote! { #inner #some(#ident) },
-                value_write(&f.name, &f.kind, quote!(__v), quote!(__v), ctx.as_ref(), root)?,
+                value_write(
+                    (&f.name, owner),
+                    &f.kind,
+                    quote!(__v),
+                    quote!(__v),
+                    ctx.as_ref(),
+                    root,
+                )?,
             )
         };
         self.rows.push(row);
@@ -110,7 +113,7 @@ impl Walk<'_> {
     fn optional_framing(
         &mut self,
         item: &mut Item<'_>,
-        own: Own,
+        own: Own<'_>,
         when: &Presence,
         f: &crate::Field,
     ) -> Result<(), Error> {
@@ -139,9 +142,9 @@ impl Walk<'_> {
         }
         let sub = format_ident!("__{}Opt{}", owner, item.opt_n);
         item.opt_n += 1;
-        let len = Literal::usize_unsuffixed((bits / 8) as usize);
+        let len = int((bits / 8) as usize);
         item.items.extend(hidden_block(root, &sub, &len, &self.endian, block_field(f, root)));
-        item.via.push(quote!(<#sub as #root::Layout>::ENCODE_FALLIBLE));
+        item.via.push(quote!(<#sub as #root::__private::Block>::ENCODE_FALLIBLE));
         let gate = self.presence_rows(when, name);
         self.rows.push(Row::new(name, span_of_kind(&f.kind, name)).when(gate).table(
             &sub,
@@ -151,11 +154,10 @@ impl Walk<'_> {
         ));
 
         let present = self.env.condition(owner, "#[when]", e)?;
-        let read = read_layout(&format_ident!("__o"), &sub, &len, root);
+        let decode = block_decode(root, &sub);
         self.parse_steps.extend(quote! {
             let #ident = if #present {
-                #read
-                #root::Stated::new(__o.#ident)
+                #root::Stated::new(__r.read(#len, #decode)?.#ident)
             } else {
                 #root::Stated::default()
             };
@@ -170,14 +172,12 @@ impl Walk<'_> {
         let n = super::patch::derived_value(d, own, name, root)?;
         let fits = super::patch::fits(super::patch::Target::Field(&ty, 0), &n, name, root);
         let holds = condition(e, &|n, want| self.written(own, n, want), root)?;
+        let bytes = block_encode(root, &sub, &[quote!(<#ty as #root::WireInt>::from_i64(#n))]);
         self.byte_steps.extend(quote! {
             match #holds {
                 #some(true) => {
                     #fits
-                    out.push(
-                        &#sub { #ident: <#ty as #root::WireInt>::from_i64(#n) }
-                            .encode_in::<__O>()?,
-                    )?;
+                    out.push(&#bytes)?;
                 }
                 #some(false) => {}
                 _ => return #err(#root::EncodeError::Inexact { field: #name, value: 0 }),
@@ -186,20 +186,13 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Decode's test of whether the optional field `name` is present, as a `bool` expression. A
-    /// byte-addressed flag before the field is read into `__flag` first, by statements this adds.
-    pub(super) fn presence_read(
-        &mut self,
-        when: &Presence,
-        name: &str,
-    ) -> Result<TokenStream, Error> {
+    /// Decode's test of whether the optional field `name` is present, as a `bool` expression,
+    /// which reads a byte-addressed flag before the field.
+    pub(super) fn presence_read(&self, when: &Presence, name: &str) -> Result<TokenStream, Error> {
         let owner = self.owner;
         match when {
             Presence::When(e) => self.env.condition(owner, "#[when]", e),
-            Presence::Prefix => {
-                self.parse_steps.extend(flag::read(name, self.root));
-                Ok(quote!(__flag))
-            }
+            Presence::Prefix => Ok(flag::read(name)),
             Presence::Remaining => Err(Error::Refused(format!(
                 "{owner}: `{name}` is present when bytes remain, which needs a fixed width"
             ))),
@@ -224,7 +217,7 @@ impl Walk<'_> {
     /// `write` with the value bound to `bind`.
     pub(super) fn optional_write(
         &mut self,
-        own: Own,
+        own: Own<'_>,
         when: &Presence,
         (name, bind): (&str, TokenStream),
         write: TokenStream,
@@ -246,18 +239,16 @@ impl Walk<'_> {
                     self.byte_steps.extend(quote! {
                         {
                             let __value = ::core::primitive::i64::from(#opt.is_some());
-                            match #stated {
-                                #some(__stated) => #root::EncodeError::agree(
-                                    #name,
-                                    __value,
-                                    ::core::primitive::i64::from(__stated),
-                                )?,
-                                _ => {
-                                    return ::core::result::Result::Err(
-                                        #root::EncodeError::Inexact { field: #name, value: __value },
-                                    );
-                                }
-                            }
+                            let #some(__stated) = #stated else {
+                                return ::core::result::Result::Err(
+                                    #root::EncodeError::Inexact { field: #name, value: __value },
+                                );
+                            };
+                            #root::EncodeError::agree(
+                                #name,
+                                __value,
+                                ::core::primitive::i64::from(__stated),
+                            )?;
                         }
                     });
                 }

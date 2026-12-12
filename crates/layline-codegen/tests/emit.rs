@@ -11,6 +11,15 @@ use layline_codegen::{
     BitOrder, Container, Endian, Field, Item, Kind, LayoutDef, Position, Scalar,
 };
 
+/// The payload the catalogues of these tests hold.
+fn ping() -> Item {
+    Item::Layout(LayoutDef::new(
+        "Ping",
+        Container::Bytes { bytes: 2, endian: Endian::Le },
+        vec![Field::new("seq", Kind::Scalar(Scalar::U(16)))],
+    ))
+}
+
 #[test]
 fn a_word_container_emits_as_one_extent() {
     let module = Module::new(vec![Item::Layout(LayoutDef::new(
@@ -91,7 +100,7 @@ fn a_gated_derive_is_one_cfg_attr_per_predicate() {
     ]);
 
     let emitted = generate(&module).expect("the module emits").source;
-    assert!(emitted.contains("#[derive(Debug, Clone, PartialEq, Copy)]"), "{emitted}");
+    assert!(emitted.contains("#[derive(Debug, Clone, PartialEq, Eq, Copy)]"), "{emitted}");
     assert!(
         emitted.contains(
             "#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]"
@@ -179,14 +188,16 @@ fn a_dispatch_states_its_prefix_and_its_fallback_body() {
 
     let arms = vec![DispatchArm::new(0b101, "Ping", "Ping")];
     let plain = DispatchDef::new("Frame", Scalar::U(8), arms.clone());
-    let emitted = generate(&Module::new(vec![Item::Dispatch(plain)])).expect("emits").source;
+    let emitted =
+        generate(&Module::new(vec![Item::Dispatch(plain), ping()])).expect("emits").source;
     assert!(emitted.contains("#[dispatch(id = u8)]"), "{emitted}");
     assert!(emitted.contains("body: Vec<u8>"), "the default keeps allocating:\n{emitted}");
 
     let stated = DispatchDef::new("Frame", Scalar::U(8), arms)
         .with_prefix(7)
         .with_other_body("UnknownCwBody");
-    let emitted = generate(&Module::new(vec![Item::Dispatch(stated)])).expect("emits").source;
+    let emitted =
+        generate(&Module::new(vec![Item::Dispatch(stated), ping()])).expect("emits").source;
     assert!(emitted.contains("#[dispatch(id = u8, prefix = 7)]"), "{emitted}");
     assert!(emitted.contains("body: UnknownCwBody"), "{emitted}");
     assert!(!emitted.contains("Vec<u8>"), "nothing is left of the default:\n{emitted}");
@@ -202,7 +213,8 @@ fn a_fallback_body_has_to_be_a_type_path() {
 
     let d = DispatchDef::new("Frame", Scalar::U(8), vec![DispatchArm::new(1, "Ping", "Ping")])
         .with_other_body("not a type!!");
-    let Err(Error::Invalid(_, why)) = generate(&Module::new(vec![Item::Dispatch(d)])) else {
+    let Err(Error::Invalid(_, why)) = generate(&Module::new(vec![Item::Dispatch(d), ping()]))
+    else {
         panic!("a fallback body that is not a type path must be refused");
     };
     assert!(format!("{why:?}").contains("not a Rust type path"), "{why:?}");
@@ -256,7 +268,8 @@ fn a_fallback_variant_states_its_own_documentation() {
 
     let frame = DispatchDef::new("Frame", Scalar::U(8), vec![DispatchArm::new(1, "Ping", "Ping")])
         .with_other_doc("An id this build does not carry, kept with its bytes.");
-    let emitted = generate(&Module::new(vec![Item::Dispatch(frame)])).expect("emits").source;
+    let emitted =
+        generate(&Module::new(vec![Item::Dispatch(frame), ping()])).expect("emits").source;
     assert!(emitted.contains("/// An id this build does not carry, kept with its bytes."));
     assert!(!emitted.contains("An unknown id"), "{emitted}");
 }
@@ -395,7 +408,10 @@ fn a_byte_order_from_a_parameter_emits_one_generic_body() {
         flat.contains("fn__layline_decode<__O:::layline::__private::ByteOrder>"),
         "one body, generic over the order:\n{emitted}"
     );
-    assert!(flat.contains("encode_in::<__O>()"), "the block writes in that order:\n{emitted}");
+    assert!(
+        flat.contains("Block>::encode_in::<__O>("),
+        "the block writes in that order:\n{emitted}"
+    );
 }
 
 /// A fixed order is the same body, at one order.

@@ -246,7 +246,7 @@ pub(super) fn lower_bits(p: &Parsed, order: BitOrder) -> (MessageDef, Vec<TokenS
             unreachable!("every field of a bit-addressed message is parsed by `bit_field`")
         };
         if let Kind::Var { ty } = kind {
-            checks.push(bit_codec_check(&f.name, ty, f.span, order, &p.root));
+            checks.push(bit_codec_check(ty, f.span, order, &p.root));
         }
         let field = Field::new(&f.name, kind.clone());
         match absent {
@@ -276,7 +276,8 @@ pub(super) fn lower_bits(p: &Parsed, order: BitOrder) -> (MessageDef, Vec<TokenS
 }
 
 /// Requires a `#[var]` type to implement `BitCodec` in the message's bit order.
-fn bit_codec_check(name: &str, ty: &str, span: Span, order: BitOrder, root: &Root) -> TokenStream {
+fn bit_codec_check(ty: &str, span: Span, order: BitOrder, root: &Root) -> TokenStream {
     let msb = order == BitOrder::Msb;
-    check::bound("reads_its_own_bits", name, &path(ty), quote!(BitCodec<#msb>), span, root)
+    let ty = path(ty);
+    check::bound("bit_codec", &quote!(#ty, #msb), span, root)
 }

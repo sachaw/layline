@@ -5,7 +5,7 @@ use quote::quote;
 
 use crate::root::Prelude;
 use crate::walk::row::{By, spelled};
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{field_rows, row};
 use crate::{Container, Count, Endian, Expr, Field, Kind, Len, Op, Root};
 
@@ -152,7 +152,7 @@ pub(super) fn row_tokens(row: &row::SegmentDef, root: &Root) -> TokenStream {
     let fields = match &row.table {
         Some(row::Table { ty, .. }) => {
             let ty = ident(ty);
-            quote!(<#ty as #root::Layout>::FIELDS)
+            quote!(<#ty as #root::__private::Block>::FIELDS)
         }
         None => quote!(&[]),
     };
@@ -164,7 +164,7 @@ pub(super) fn row_tokens(row: &row::SegmentDef, root: &Root) -> TokenStream {
 fn when_tokens(when: &row::Presence, root: &Root) -> TokenStream {
     match when {
         row::Presence::Flag { field, mask } => {
-            let mask = Literal::u64_unsuffixed(*mask);
+            let mask = int(*mask);
             quote!(#root::table::Presence::Flag { field: #field, mask: #mask })
         }
         row::Presence::Clear { field, mask } => {
@@ -182,16 +182,16 @@ fn when_tokens(when: &row::Presence, root: &Root) -> TokenStream {
 fn start_tokens(start: &row::Start, root: &Root) -> TokenStream {
     match start {
         row::Start::At(at) => {
-            let at = Literal::u64_unsuffixed(*at);
+            let at = int(*at);
             quote!(#root::table::Start::At(#at))
         }
         row::Start::After { segment, bits } => {
-            let bits = Literal::u64_unsuffixed(*bits);
+            let bits = int(*bits);
             quote!(#root::table::Start::After { segment: #segment, bits: #bits })
         }
         row::Start::Seek { by } => quote!(#root::table::Start::Seek { by: #by }),
         row::Start::Tail { before, bits } => {
-            let bits = Literal::u64_unsuffixed(*bits);
+            let bits = int(*bits);
             let before = match before {
                 Some(b) => quote!(::core::option::Option::Some(#b)),
                 None => quote!(::core::option::Option::None),
@@ -204,7 +204,7 @@ fn start_tokens(start: &row::Start, root: &Root) -> TokenStream {
 fn span_tokens(span: &row::Span, root: &Root) -> TokenStream {
     match span {
         row::Span::Fixed(bits) => {
-            let bits = Literal::u64_unsuffixed(*bits);
+            let bits = int(*bits);
             quote!(#root::table::Span::Fixed(#bits))
         }
         row::Span::Counted { by, each } => {
@@ -249,7 +249,7 @@ fn span_tokens(span: &row::Span, root: &Root) -> TokenStream {
         }
         row::Span::ChosenIn { on, bits } => {
             let on = discriminant_tokens(on, root);
-            let bits = Literal::u64_unsuffixed(*bits);
+            let bits = int(*bits);
             quote!(#root::table::Span::ChosenIn { on: #on, bits: #bits })
         }
         row::Span::ChosenWithin { on, by } => {
@@ -272,7 +272,7 @@ fn by_tokens(by: &By, root: &Root) -> TokenStream {
     if *scale == 1 && *offset == 0 {
         return quote!(#root::table::By::field(#field));
     }
-    let scale = Literal::u32_unsuffixed(*scale);
+    let scale = int(*scale);
     let offset = Literal::i32_unsuffixed(*offset);
     quote!(#root::table::By { field: #field, scale: #scale, offset: #offset })
 }
@@ -281,7 +281,7 @@ fn opt_u64(value: Option<u64>, root: &Root) -> TokenStream {
     let Prelude { some, none, .. } = root.prelude();
     match value {
         Some(n) => {
-            let n = Literal::u64_unsuffixed(n);
+            let n = int(n);
             quote!(#some(#n))
         }
         None => quote!(#none),

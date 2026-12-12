@@ -10,7 +10,7 @@ use quote::quote;
 use crate::model::{Inverse, Ty, Undo};
 use crate::root::Prelude;
 use crate::walk::path;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int_as};
 use crate::{Cast, Error, Expr, Op, Root};
 
 /// How a name reads where the expression is evaluated: the value as an `i64`, a `bool` or an
@@ -29,7 +29,7 @@ fn eval(e: &Expr, want: Ty, look: &Lookup<'_>, root: &Root) -> Result<(TokenStre
     let r = quote!(#root::__private::value::real);
     Ok(match e {
         Expr::Int(n) => {
-            let n = Literal::i64_suffixed(*n);
+            let n = int_as(*n, "i64");
             (quote!(#some(#n)), Ty::Int)
         }
         Expr::Real(bits) => {

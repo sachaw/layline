@@ -1,0 +1,49 @@
+[package]
+name = "layline-lint-corpus"
+description = "Source layline generates and expansions of its derives, compiled under its lint contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+layline = { path = "../layline", features = ["num"] }
+
+[build-dependencies]
+layline-lint-corpus-models = { path = "models" }
+layline-lint-corpus-plain = { path = "plain" }
+
+[dev-dependencies]
+layline-codegen = { path = "../layline-codegen" }
+layline-lint-corpus-models = { path = "models" }
+
+[lints.rust]
+warnings = "deny"
+unused = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+integer_division = "deny"
+panic = "deny"
+shadow_reuse = "deny"
+shadow_same = "deny"
+shadow_unrelated = "deny"
+string_slice = "deny"
+todo = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+cognitive_complexity = "allow"
+doc_markdown = "allow"
+missing_const_for_fn = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"

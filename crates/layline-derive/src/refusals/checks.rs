@@ -42,7 +42,7 @@ pub struct Packet {
             quote::quote!(
                 const SEGMENTS: &'static [::layline::table::SegmentDef<'static>] = &[];
             ),
-            quote::quote!(fn decode_with_nested),
+            quote::quote!(fn decode_from),
             quote::quote!(fn encode_into_with),
         ],
     );
@@ -58,7 +58,7 @@ pub enum Body {
     #[other]
     Unknown(Vec<u8>),
 }"#,
-        quote::quote!(<Point as ::layline::Message>::decode_in_stream),
+        quote::quote!(__r.message::<Point>),
     );
 }
 
@@ -114,15 +114,7 @@ pub struct Packet {
     pub crc: u8,
 }"#,
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_checksum_fits_Packet_crc<
-                    A: ::layline::__private::ChecksumFits<T>,
-                    T,
-                >() {
-                }
-                let _ = __layline_checksum_fits_Packet_crc::<wire::Crc16Ccitt, u8>;
-            };
+            const _: () = ::layline::__private::must::checksum_fits::<wire::Crc16Ccitt, u8>();
         ),
     );
 }
@@ -138,11 +130,7 @@ pub struct Packet {
     pub items: Vec<u8>,
 }"#,
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_carries_an_integer_head<T: ::layline::WireInt>() {}
-                let _ = __layline_carries_an_integer_head::<Blob>;
-            };
+            const _: () = ::layline::__private::must::wire_int::<Blob>();
         ),
     );
 }
@@ -157,11 +145,7 @@ pub struct Packet {
     pub id: NotACodec,
 }"#,
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_is_self_delimiting_id<T: ::layline::VarCodec>() {}
-                let _ = __layline_is_self_delimiting_id::<NotACodec>;
-            };
+            const _: () = ::layline::__private::must::var_codec::<NotACodec>();
         ),
     );
 }
@@ -186,33 +170,19 @@ pub struct Packet {
 }
 
 #[test]
-fn nested_reference_is_asserted_against_the_child_table() {
+fn nested_reference_is_required_of_the_child_as_an_integer() {
     expands_with(
         NESTED_COUNT,
         quote::quote!(
-            const _: () = ::core::assert!(
-                ::layline::table::field_width(
-                    <PackedHeader as ::layline::Layout>::FIELDS,
-                    "n_entires"
-                ) != 0,
-                "`Packet`: `header.n_entires` names no field of nested layout `PackedHeader`.  Check the spelling"
-            );
+            const _: fn(&PackedHeader) =
+                |__nested| ::layline::__private::must::wire_int_at(&__nested.n_entires);
         ),
     );
 }
 
 #[test]
-fn nested_reference_reads_through_a_wire_int_accessor() {
-    expands_with(
-        NESTED_COUNT,
-        quote::quote!(
-            fn __layline_Packet_header_n_entires(
-                __nested: &PackedHeader,
-            ) -> &impl ::layline::WireInt {
-                &(*__nested).n_entires
-            }
-        ),
-    );
+fn nested_reference_reads_the_field_in_place() {
+    expands_with(NESTED_COUNT, quote::quote!(::layline::WireInt::to_i64(&__b0.header.n_entires)));
 }
 
 #[test]
@@ -227,21 +197,45 @@ pub struct Packet {
     expands_with(
         src,
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_is_nestable_header<T: ::layline::__private::Nestable>() {}
-                let _ = __layline_is_nestable_header::<PackedHeader>;
-            };
+            const _: () = ::layline::__private::must::nestable::<PackedHeader>();
         ),
     );
-    let got = expansion(src);
-    let block =
-        got.find("header:PackedHeader").expect("the nested layout is a field of the hidden block");
-    let derives = got[..block].rfind("#[derive(").expect("the hidden block derives");
-    assert!(
-        got[derives..block].contains("PartialEq"),
-        "the hidden block is not `PartialEq`:\n{got}"
-    );
+}
+
+#[test]
+fn no_expansion_silences_a_lint() {
+    let checked = r#"#[derive(Message)]
+pub struct Checked {
+    pub kind: u8,
+    #[var]
+    pub id: Blob,
+    #[count(id)]
+    pub items: Vec<u8>,
+    #[checksum(wire::Crc16Ccitt, over = ..)]
+    pub crc: u16,
+}
+
+#[derive(Layout)]
+#[layout(bytes = 4)]
+pub struct Sealed {
+    pub n: u16,
+    #[checksum(wire::Crc16Ccitt, over = n..)]
+    pub crc: u16,
+}
+
+#[derive(Message)]
+pub enum Body {
+    #[value(1)]
+    Point(Point),
+    #[other]
+    Unknown(Vec<u8>),
+}"#;
+    for src in [NESTED_COUNT, checked] {
+        let got = expansion(src);
+        for silencer in ["#[allow(", "#![allow(", "#[expect(", "#![expect("] {
+            assert!(!got.contains(silencer), "the expansion holds `{silencer}`:\n{got}");
+        }
+    }
 }
 
 #[test]
@@ -309,9 +303,10 @@ struct Holder {
     expands_with(
         src,
         quote::quote!(
-            pub fn decode(
-                wire: &[::core::primitive::u8; 10usize],
-            ) -> ::layline::__private::Decoded<Self, { <Sig as ::layline::Layout>::DECODE_FALLIBLE }>
+            type Decoded = ::layline::__private::Decoded<
+                Self,
+                { <Sig as ::layline::Layout>::DECODE_FALLIBLE },
+            >;
         ),
     );
     let refused = tokens(&quote::quote!(!<Sig as ::layline::Layout>::DECODE_FALLIBLE));
@@ -319,7 +314,7 @@ struct Holder {
 }
 
 #[test]
-fn an_asserting_or_internal_layout_publishes_a_fallible_decode() {
+fn an_asserting_layout_publishes_a_fallible_decode() {
     let fallible = quote::quote!(
         const DECODE_FALLIBLE: ::core::primitive::bool = true;
     );
@@ -333,14 +328,6 @@ struct Sig {
 }"#,
         fallible.clone(),
     );
-    expands_with(
-        r#"#[derive(Debug, Clone, PartialEq, Layout)]
-#[layout(bytes = 4, endian = be, internal)]
-struct Inner {
-    x: u32,
-}"#,
-        fallible.clone(),
-    );
     let plain = expansion(
         r#"#[derive(Debug, Clone, PartialEq, Layout)]
 #[layout(bytes = 4, endian = be)]
@@ -349,6 +336,25 @@ struct Plain {
 }"#,
     );
     assert!(!plain.contains(&tokens(&fallible)), "a plain record is not fallible");
+}
+
+#[test]
+fn an_internal_layout_is_a_block() {
+    let block = expansion(
+        r#"#[derive(Debug, Clone, PartialEq, Layout)]
+#[layout(bytes = 6, endian = be, internal)]
+struct Inner {
+    x: u32,
+    #[bytes(2)]
+    child: Ping,
+}"#,
+    );
+    let held = quote::quote!(
+        type Held<'__a> = (u32, &'__a Ping);
+    );
+    assert!(block.contains(&tokens(&held)), "a block borrows a nested layout");
+    let layout = tokens(&quote::quote!(impl ::layline::Layout for Inner));
+    assert!(!block.contains(&layout), "a block is not a layout");
 }
 
 #[test]
@@ -434,21 +440,13 @@ pub struct Header {{
     expands_with(
         &header(", order = msb"),
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_reads_its_own_bits_n<T: ::layline::BitCodec<true>>() {}
-                let _ = __layline_reads_its_own_bits_n::<ExpGolomb>;
-            };
+            const _: () = ::layline::__private::must::bit_codec::<ExpGolomb, true>();
         ),
     );
     expands_with(
         &header(""),
         quote::quote!(
-            const _: () = {
-                #[allow(non_snake_case)]
-                fn __layline_reads_its_own_bits_n<T: ::layline::BitCodec<false>>() {}
-                let _ = __layline_reads_its_own_bits_n::<ExpGolomb>;
-            };
+            const _: () = ::layline::__private::must::bit_codec::<ExpGolomb, false>();
         ),
     );
 }
@@ -464,7 +462,7 @@ pub struct Header {
 }"#,
         quote::quote!(
             const _: () = ::core::assert!(
-                <Tag as ::layline::FieldCodec>::BITS as ::core::primitive::u64 == 6,
+                <Tag as ::layline::FieldCodec>::BITS == 6,
                 "Header: the width of field `tag` differs from `<Tag as FieldCodec>::BITS`.  Declare the codec's width"
             );
         ),
@@ -509,7 +507,7 @@ pub struct M {
     #[message]
     pub child: Block,
 }"#,
-        quote::quote!(<Block as ::layline::Message>::decode_in_stream),
+        quote::quote!(__r.message::<Block>),
     );
 }
 

@@ -7,8 +7,7 @@
 
 use layline::{EncodeError, MAX_NESTING_DEPTH, Message, ParseError, Stated};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// An object: its type byte, then its fields.
 #[derive(Message, Debug, Clone, PartialEq)]
@@ -246,13 +245,13 @@ fn random_bytes_decode_to_what_encodes_back() {
     let mut r = rng::Rng(0x0B1E_C700_0000_0001);
     let mut whole = 0;
     for _ in 0..20_000 {
-        let mut buf = vec![0u8; (r.next() % 40) as usize];
+        let mut buf = vec![0u8; (r.word() % 40) as usize];
         r.fill(&mut buf);
         // Mostly presence bytes and the catalogue's type bytes, so bodies often parse.
         for b in buf.iter_mut() {
-            match r.next() % 6 {
-                0 | 1 => *b = (r.next() % 2) as u8,
-                2 => *b = [110, 120, 21][(r.next() % 3) as usize],
+            match r.word() % 6 {
+                0 | 1 => *b = (r.word() % 2) as u8,
+                2 => *b = [110, 120, 21][(r.word() % 3) as usize],
                 3 => *b = 0,
                 _ => {}
             }

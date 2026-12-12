@@ -16,6 +16,8 @@ struct Catalog<'a> {
     prefix_bits: Option<u32>,
     variants: Vec<Variant<'a>>,
     unknown: &'a syn::Ident,
+    /// Whether the `#[other]` variant borrows its body, which is then the bytes decode is given.
+    borrows: bool,
 }
 
 struct Variant<'a> {
@@ -139,6 +141,7 @@ fn parse(input: &DeriveInput) -> syn::Result<Catalog<'_>> {
 
     let mut variants = Vec::new();
     let mut unknown: Option<&syn::Ident> = None;
+    let mut borrows = false;
     let mut seen: Vec<(u128, proc_macro2::Span)> = Vec::new();
 
     for v in &data.variants {
@@ -180,6 +183,7 @@ fn parse(input: &DeriveInput) -> syn::Result<Catalog<'_>> {
                     ));
                 }
                 unknown = Some(&v.ident);
+                borrows = named.named.iter().any(|f| matches!(f.ty, syn::Type::Reference(_)));
                 continue;
             }
         };
@@ -250,6 +254,7 @@ fn parse(input: &DeriveInput) -> syn::Result<Catalog<'_>> {
         prefix_bits,
         variants,
         unknown,
+        borrows,
     })
 }
 
@@ -277,18 +282,18 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
 
     let (body_lt, dispatch_generics) = body_lifetime(catalog.generics);
 
+    let unlisted = if catalog.borrows {
+        quote! { Self::#unknown { id, body } }
+    } else {
+        quote! { Self::#unknown { id, body: ::core::convert::From::from(body) } }
+    };
     let decode_arms = catalog.variants.iter().map(|v| {
         let vid = v.ident;
         let ty = v.ty;
         let id = &v.id;
         quote! {
-            #id => match <#ty as #root::Layout>::decode_slice(body) {
-                ::core::result::Result::Ok(payload) => Self::#vid(payload),
-                ::core::result::Result::Err(_) => Self::#unknown {
-                    id,
-                    body: ::core::convert::From::from(body),
-                },
-            },
+            #id => <#ty as #root::Layout>::decode_slice(body)
+                .map_or_else(|_| #unlisted, Self::#vid),
         }
     });
 
@@ -302,7 +307,7 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
         let vid = v.ident;
         let ty = v.ty;
         quote! {
-            Self::#vid(payload) => <#ty as #root::Layout>::encode_into(payload, out)?,
+            Self::#vid(payload) => <#ty as #root::Layout>::encode_into(payload, out),
         }
     });
     // The catalogue refuses what any arm's layout refuses.
@@ -330,6 +335,16 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
         .collect();
     let held_by_one_variant =
         |i: usize| type_tokens.iter().filter(|t| **t == type_tokens[i]).count() == 1;
+    // A lifetime that no bound and no payload names is not named.
+    let names_lifetime = |ty: &syn::Type| crate::attr::spelled(ty).contains('\'');
+    let named = where_clause.is_some() || catalog.variants.iter().any(|v| names_lifetime(v.ty));
+    let (slot_generics, slot_ty) = if named {
+        (quote!(#impl_generics), quote!(#ty_generics))
+    } else {
+        let elided = catalog.generics.lifetimes().map(|_| quote!('_));
+        let elided = quote!(#(#elided),*);
+        (quote!(), if elided.is_empty() { quote!() } else { quote!(<#elided>) })
+    };
     let slot_impls = catalog.variants.iter().enumerate().filter_map(|(i, v)| {
         if !held_by_one_variant(i) {
             return None;
@@ -338,18 +353,19 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
         let ty = v.ty;
         Some(quote! {
             #[automatically_derived]
-            impl #impl_generics ::core::convert::From<#ty> for #ident #ty_generics #where_clause {
+            impl #slot_generics ::core::convert::From<#ty> for #ident #slot_ty #where_clause {
                 fn from(payload: #ty) -> Self {
                     Self::#vid(payload)
                 }
             }
 
             #[automatically_derived]
-            impl #impl_generics #root::Slot<#ty> for #ident #ty_generics #where_clause {
+            impl #slot_generics #root::Slot<#ty> for #ident #slot_ty #where_clause {
                 fn slot(&self) -> ::core::option::Option<&#ty> {
-                    match self {
-                        Self::#vid(payload) => ::core::option::Option::Some(payload),
-                        _ => ::core::option::Option::None,
+                    if let Self::#vid(payload) = self {
+                        ::core::option::Option::Some(payload)
+                    } else {
+                        ::core::option::Option::None
                     }
                 }
             }
@@ -390,10 +406,7 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
             fn decode(id: #id_ty, body: &#body_lt [::core::primitive::u8]) -> Self {
                 match id {
                     #(#decode_arms)*
-                    _ => Self::#unknown {
-                        id,
-                        body: ::core::convert::From::from(body),
-                    },
+                    _ => #unlisted,
                 }
             }
 
@@ -423,9 +436,9 @@ fn expand(catalog: &Catalog<'_>) -> TokenStream {
                     Self::#unknown { body, .. } => {
                         let bytes: &[::core::primitive::u8] = body;
                         #root::Buffer::push(out, bytes)?;
+                        ::core::result::Result::Ok(())
                     }
                 }
-                ::core::result::Result::Ok(())
             }
         }
 

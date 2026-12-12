@@ -3,7 +3,7 @@
 
 #![cfg(feature = "derive")]
 
-use layline::{EncodeError, FieldCodec, Layout, ParseError};
+use layline::{EncodeError, FieldCodec, Layout, ParseError, Word};
 
 #[derive(FieldCodec, Debug, Clone, Copy, PartialEq, Eq)]
 #[bits(1)]
@@ -409,4 +409,30 @@ fn an_integer_discriminant_is_the_raw_value() {
     assert_eq!(Lane::from_raw(0), Lane::East);
     assert_eq!(Lane::from_raw(3), Lane::South);
     assert_eq!(Lane::West.to_raw(), 1);
+}
+
+/// A five-bit code over a signed field.
+#[derive(FieldCodec, Debug, Clone, Copy, PartialEq, Eq)]
+#[bits(5)]
+pub struct Step(pub u8);
+
+#[derive(Layout, Debug, Clone, Copy, PartialEq, Eq)]
+#[layout(bits = 8)]
+pub struct Trim {
+    #[bits(5)]
+    #[overlay(step: Step)]
+    pub offset: i8,
+    #[bits(3)]
+    pub gain: u8,
+}
+
+#[test]
+fn an_overlay_on_a_signed_field_extends_the_sign_from_the_field_width() {
+    let mut trim = Trim { offset: 0, gain: 5 };
+    trim.set_step(Step(0b1_1101));
+    assert_eq!(trim.offset, -3);
+    assert_eq!(trim.step(), Step(0b1_1101));
+    let wire = trim.encode().unwrap();
+    assert_eq!(wire, [0b1011_1101]);
+    assert_eq!(Trim::decode(&wire), trim);
 }

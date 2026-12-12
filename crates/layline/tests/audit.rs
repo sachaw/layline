@@ -15,8 +15,7 @@ const ABSENT: u64 = (-1e9f32).to_bits() as u64;
 type Crc16Ccitt = Crc<u16, 0x1021, 0xFFFF, 0x0000, false>;
 type Sum16NegLe = Sum16Neg<false>;
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::fixtures;
 
 use fixtures::{Body, Ping, Switched};
 use layline::{Layout, Message};

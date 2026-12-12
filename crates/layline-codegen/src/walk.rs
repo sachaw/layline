@@ -15,16 +15,16 @@ pub use message::{
 };
 pub(crate) use reference::references;
 pub use row::field_rows;
-pub use tokens::{WidthAttr, kind_ty, width_attr};
+pub use tokens::{WidthAttr, int, int_as, kind_ty, width_attr};
 pub(crate) use tokens::{
-    block_field, doc_attr, doc_lines, emit_field, emit_message_field, endian_arg, hidden_block,
-    path, scalar_ty,
+    block_decode, block_encode, block_field, doc_attr, doc_lines, emit_field, emit_message_field,
+    endian_arg, hidden_block, path, scalar_ty,
 };
 
 #[cfg(feature = "emit")]
 pub(crate) use fixed::{emit_dispatch, emit_enum, emit_layout};
 #[cfg(feature = "emit")]
-pub(crate) use message::{emit_choice, emit_message};
+pub(crate) use message::{emit_choice, emit_message, mentions};
 #[cfg(feature = "emit")]
 pub(crate) use reference::{Reference, Referent};
 #[cfg(feature = "emit")]

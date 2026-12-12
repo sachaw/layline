@@ -2,8 +2,9 @@
 
 /// A byte buffer that encode appends to and patches.
 ///
-/// Encode fills in computed values and reads checksum ranges through
-/// [`written_mut`](Self::written_mut). Implemented for [`Vec<u8>`](alloc::vec::Vec) and [`Fixed`].
+/// Encode fills in computed values through [`hole`](Self::hole) and [`fill`](Self::fill), and
+/// reads checksum ranges through [`span`](Self::span). Implemented for [`Vec<u8>`](alloc::vec::Vec)
+/// and [`Fixed`].
 ///
 /// ```
 /// use layline_core::{Buffer, Fixed};
@@ -56,6 +57,105 @@ pub trait Buffer {
             left -= take;
         }
         Ok(())
+    }
+
+    /// Append zero bytes up to the next multiple of `align` bytes counted from position `from`.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if there is no room.
+    fn align(&mut self, from: usize, align: usize) -> Result<(), Overflow> {
+        match align {
+            0 => Ok(()),
+            align => self.pad((align - self.since(from).len() % align) % align),
+        }
+    }
+
+    /// The bytes written from position `start` on: none if `start` is past the end.
+    fn since(&self, start: usize) -> &[u8] {
+        self.written().get(start..).unwrap_or_default()
+    }
+
+    /// The bytes written from position `from` up to `to`: none if there are no such bytes.
+    fn span(&self, from: usize, to: usize) -> &[u8] {
+        self.written().get(from..to).unwrap_or_default()
+    }
+
+    /// Append `N` zero bytes for [`fill`](Self::fill) to overwrite once their value is known.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if there is no room.
+    fn hole<const N: usize>(&mut self) -> Result<Mark<N>, Overflow>
+    where
+        Self: Sized,
+    {
+        let mark = Mark::at(self.len());
+        self.push(&[0; N])?;
+        Ok(mark)
+    }
+
+    /// The `N` written bytes at `mark`.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if they are not all written.
+    fn slot<const N: usize>(&mut self, mark: Mark<N>) -> Result<&mut [u8; N], Overflow>
+    where
+        Self: Sized,
+    {
+        self.written_mut()
+            .get_mut(mark.start()..)
+            .and_then(|bytes| bytes.first_chunk_mut())
+            .ok_or(Overflow)
+    }
+
+    /// Overwrite the `N` written bytes at `mark`.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if they are not all written.
+    fn fill<const N: usize>(&mut self, mark: Mark<N>, bytes: [u8; N]) -> Result<(), Overflow>
+    where
+        Self: Sized,
+    {
+        *self.slot(mark)? = bytes;
+        Ok(())
+    }
+}
+
+/// The place of `N` bytes in a [`Buffer`], which encode fills in once their value is known.
+///
+/// ```
+/// use layline_core::{Buffer, Fixed};
+///
+/// let mut room = [0u8; 4];
+/// let mut out = Fixed::new(&mut room);
+/// let len = out.hole::<2>().unwrap();
+/// out.push(&[7, 7]).unwrap();
+/// out.fill(len, [0, 2]).unwrap();
+/// assert_eq!(out.written(), &[0, 2, 7, 7]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mark<const N: usize>(usize);
+
+impl<const N: usize> Mark<N> {
+    /// The `N` bytes from position `start`.
+    #[must_use]
+    pub const fn at(start: usize) -> Self {
+        Self(start)
+    }
+
+    /// The position of the first byte.
+    #[must_use]
+    pub const fn start(self) -> usize {
+        self.0
+    }
+
+    /// The position after the last byte.
+    #[must_use]
+    pub const fn end(self) -> usize {
+        self.0.saturating_add(N)
     }
 }
 

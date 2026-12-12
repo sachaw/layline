@@ -1,13 +1,10 @@
 //! Magic values and checksums, checked through the model.
 
-#[path = "support/mod.rs"]
-mod support;
-
 use layline_codegen::{
     Container, CoverTo, Coverage, Endian, Field, Invalid, Kind, LayoutDef, MessageDef, Scalar,
     Segment,
 };
-use support::{bytes, u, validate_layout, validate_message};
+use layline_test_support::model::{bytes, u, validate_layout, validate_message};
 
 fn refusal(why: Invalid) -> String {
     match &why {

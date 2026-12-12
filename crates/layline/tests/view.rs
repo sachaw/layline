@@ -3,11 +3,9 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::fixtures;
 
 use fixtures::{NavState, NavStateView};
 use layline::{FieldCodec, Layout, View};
@@ -90,7 +88,7 @@ fn a_setter_touches_its_own_bytes_and_nothing_else() {
 fn a_word_setter_touches_its_own_bits_and_nothing_else() {
     let mut rng = Rng(0xB175);
     for _ in 0..5_000 {
-        let word = [rng.next() as u8, (rng.next() >> 8) as u8];
+        let word = [rng.word() as u8, (rng.word() >> 8) as u8];
         let mut wire = word;
         let view = StatusWordView::from_wire_mut(&mut wire);
         view.set_mode(Mode::Track);

@@ -4,6 +4,7 @@
 //!
 //! - [`Layout`]: a fixed-size type, described by a [`FieldDef`](table::FieldDef) table.
 //! - [`Message`]: a variable-length type, described by a [`SegmentDef`](table::SegmentDef) table.
+//! - [`Reader`]: the cursor decode reads through.
 //! - [`EncodeError`]: why an encode refused a value.
 //! - [`Stated`]: a number the wire states about other fields, which encode writes.
 //! - [`audit`]: prints those tables.
@@ -42,6 +43,7 @@ mod int;
 mod mask;
 mod message;
 mod reach;
+mod reader;
 mod row;
 mod segment;
 mod slot;
@@ -108,7 +110,7 @@ pub mod __private {
     pub use crate::encode::{Buffered, Buffers, Encoded, Encodes};
 
     pub use crate::__layline_alloc as alloc_only;
-    pub use crate::field::{Decoded, Decodes, Fallibility, assert_layout};
+    pub use crate::field::{Block, Decoded, Decodes, Fallibility, assert_layout};
     pub use crate::order::{Be, ByteOrder, Le};
     pub use crate::reach::{Link, Node, Unfrozen};
 
@@ -142,6 +144,31 @@ pub mod __private {
 
     #[diagnostic::do_not_recommend]
     impl<A, T> ChecksumFits<T> for A where A: crate::Checksum<Output = T> {}
+
+    /// Requirements on types a derive names but cannot see. Each is a call in a `const _`, so an
+    /// unmet one is an error at the type, worded by the trait's `on_unimplemented`.
+    pub mod must {
+        /// `T` is a [`WireInt`](crate::WireInt).
+        pub const fn wire_int<T: crate::WireInt>() {}
+
+        /// The field at a place is a [`WireInt`](crate::WireInt).
+        pub const fn wire_int_at<T: crate::WireInt>(_: &T) {}
+
+        /// A place exists.
+        pub const fn field_at<T>(_: &T) {}
+
+        /// `T` is a [`VarCodec`](crate::VarCodec).
+        pub const fn var_codec<T: crate::VarCodec>() {}
+
+        /// `T` is a [`BitCodec`](crate::BitCodec) in the bit order `MSB`.
+        pub const fn bit_codec<T: crate::BitCodec<MSB>, const MSB: bool>() {}
+
+        /// `T` can be nested in a message.
+        pub const fn nestable<T: super::Nestable>() {}
+
+        /// The checksum `A` fits a field of type `T`.
+        pub const fn checksum_fits<A: super::ChecksumFits<T>, T>() {}
+    }
 }
 
 /// Its items with the `alloc` feature, and nothing without it, for generated code that returns
@@ -173,15 +200,16 @@ mod sealed {
 
 pub use bits::{BitCodec, BitReader, BitWriter};
 pub use bound::WireInt;
-pub use buffer::{Buffer, Fixed, Overflow};
+pub use buffer::{Buffer, Fixed, Mark, Overflow};
 pub use checksum::Checksum;
 pub use codec::{FieldCodec, Nonzero};
 pub use dispatch::Dispatch;
 pub use encode::EncodeError;
 pub use extent::Extent;
-pub use field::{Layout, LayoutError};
+pub use field::{Layout, LayoutError, Word};
 pub use int::{I, U};
 pub use message::{MAX_NESTING_DEPTH, ParseError};
+pub use reader::{Reader, Window};
 pub use segment::{Choice, Message, MessageRef};
 pub use slot::Slot;
 pub use stated::Stated;

@@ -13,8 +13,10 @@ type that declares nothing of the kind, and holds no type that does, returns the
 
 ```toml
 [dependencies]
-layline = "0.7"
+layline = "0.8"
 ```
+
+The crates need Rust 1.88.
 
 ## Layouts
 
@@ -41,16 +43,19 @@ assert_eq!(
 );
 ```
 
+`decode` and `encode` are methods of the `Layout` trait, which the `use` brings into scope beside
+the derive.
+
 A layout of up to 64 bits is shifts and masks on one integer. At 8, 16, 32 or 64 bits it also
-converts to and from that integer: `Header::from_bits(0x1A05)` is the header above, read
-big-endian. Add `truncate` to `#[layout(..)]` to have encode keep the low bits of an oversized
+implements `Word`, which converts to and from that integer: `Header::from_bits(0x1A05)` is the
+header above, read big-endian. Add `truncate` to `#[layout(..)]` to have encode keep the low bits of an oversized
 value, as a hardware register does, instead of refusing it; such a layout's `encode` returns the
 bytes.
 
 Add `view` to `#[layout(..)]` for `<Name>View`, which reads and writes fields in place. A view
-reads any bytes, so a reader can inspect a corrupt record; `verify()` runs the checks `decode`
-runs, `checked(&wire)` views only bytes that pass them, and `seal()` restamps magic bytes and
-checksums after the setters.
+reads any bytes, so a reader can inspect a corrupt record. Where the layout declares a check,
+`verify()` runs the checks `decode` runs, `checked(&wire)` views only bytes that pass them, and
+`seal()` restamps magic bytes and checksums after the setters.
 
 In a `bytes = N` layout a `bool` is one byte that must be 0 or 1: decode refuses any other value.
 A flag byte that any nonzero value sets is `#[codec(8)] halted: layline::Nonzero`.
@@ -215,6 +220,40 @@ fields, such as Kaitai's `#[with(extension_len - 1 - len)]`, which encode reads 
 
 Every attribute is documented on its derive.
 
+## Reading by hand
+
+Decode reads through a `Reader`, a cursor that checks every bound it crosses and reports where
+in the input a read failed. A hand-written `Message` implements `decode_from` over one, and so
+neither it nor the code the derives write indexes a slice or can panic on short input:
+
+```rust
+use layline::{ParseError, Reader};
+
+let mut r = Reader::new(&[2, 0xAB, 0xCD, 9]);
+let [len] = r.array()?;
+assert_eq!(r.take(usize::from(len))?, &[0xAB, 0xCD]);
+assert_eq!(r.remaining(), 1);
+assert_eq!(r.take(2), Err(ParseError::Short { need_bytes: 5, got_bytes: 4, at: 3 }));
+# Ok::<(), ParseError>(())
+```
+
+Encode writes through a `Buffer`, which reserves a `Mark` for a value known only once later
+bytes are written, and fills it in then.
+
+## Lints
+
+The code the derives and `layline-codegen` write silences no lint, and needs none silenced. It
+is clean under `clippy::pedantic`, `clippy::nursery` and the restriction lints a parser is held
+to, among them `indexing_slicing`, `arithmetic_side_effects`, `as_conversions` and
+`allow_attributes`. `layline_codegen::emit::LINT_CONTRACT` is the whole list, and the
+repository compiles a corpus of generated source and derive expansions under it, each also with
+its derives written out as plain source, where no lint passes over a macro's expansion.
+
+The contract leaves out the lints that measure a definition and not the code written for it:
+the length of a function, the number of `bool` fields in a struct, and the wording of
+documentation a model supplies. It leaves out `missing_const_for_fn`: a generated function is
+`const` only where its body is for every type.
+
 ## Features
 
 | Feature | Enables | Default |
@@ -229,7 +268,9 @@ Every attribute is documented on its derive.
 
 - `layline-core`: the `no_std` runtime, with no dependencies.
 - `layline-derive`: the derive macros.
-- `layline-codegen`: generates Rust source from a model, for formats defined outside Rust.
+- `layline-codegen`: generates Rust source from a model, for formats defined outside Rust. A
+  `Package` of modules knows every type its items hold, so it derives `Eq` where the fields
+  allow, boxes a large switch arm, and imports the `Box`, `String` and `Vec` a module holds.
 
 ## License
 

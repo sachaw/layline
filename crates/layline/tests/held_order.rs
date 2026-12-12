@@ -10,8 +10,7 @@ use layline::{EncodeError, Layout, Message, ParseError};
 
 type Crc16 = Crc<u16, 0x1021, 0xFFFF, 0x0000, false>;
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 #[derive(Layout, Debug, Clone, Copy, PartialEq)]
 #[layout(bits = 8, order = msb)]
@@ -240,12 +239,12 @@ fn a_random_wire_either_errors_or_round_trips() {
     let mut r = rng::Rng(0x0DE5_C0DE);
     let mut decoded = 0;
     for i in 0..8192 {
-        let len = (r.next() as usize) % 48;
+        let len = (r.word() as usize) % 48;
         let mut wire = vec![0u8; len];
         r.fill(&mut wire);
         // Mostly short masks and counts, so some wires decode.
         if len >= 8 {
-            wire[..4].copy_from_slice(&(r.next() as u32 & 0x3).to_be_bytes());
+            wire[..4].copy_from_slice(&(r.word() as u32 & 0x3).to_be_bytes());
             wire[6] = 0;
             wire[7] %= 3;
         }

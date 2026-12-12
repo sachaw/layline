@@ -1,10 +1,10 @@
 //! A catalogue: its arms, dispatch, and one segment table per arm.
 
-use proc_macro2::{Literal, TokenStream};
+use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Check;
-use super::body::{Bind, Item, Own, Walked, walk_segments};
+use super::body::{Bind, Item, Own, Reads, Walked, walk_segments};
 use super::cursor::too_deep;
 use super::recursion::{names_self, open_end};
 use super::refuse::End;
@@ -13,7 +13,7 @@ use crate::Derive;
 use crate::root::Prelude;
 #[cfg(feature = "emit")]
 use crate::walk::derive_attr;
-use crate::walk::tokens::ident;
+use crate::walk::tokens::{ident, int};
 use crate::walk::{doc_attr, references, row};
 use crate::{ChoiceDef, Error, Root};
 
@@ -25,7 +25,7 @@ pub struct ChoiceParts {
     pub checks: Vec<Check>,
     /// Hidden per-arm layouts, and the constants the arms assert.
     pub blocks: TokenStream,
-    /// `impl Choice for Name { const ARMS; fn decode_with_nested; fn encode_into }`.
+    /// `impl Choice for Name { const ARMS; fn decode_from; fn encode_into }`.
     pub codec: TokenStream,
 }
 
@@ -38,10 +38,11 @@ pub struct ChoiceParts {
 pub(crate) fn emit_choice(
     c: &ChoiceDef,
     derives: &[Derive],
+    eq: bool,
     root: &Root,
 ) -> Result<(TokenStream, Vec<row::ArmDef>), Error> {
     let name = ident(&c.name);
-    let der = derive_attr(derives, &c.derives)?;
+    let der = derive_attr(derives, &c.derives, eq)?;
     let doc = doc_attr(&c.doc);
     let (ChoiceParts { variants, checks, blocks, codec }, arms) = lower_choice(c, derives, root)?;
     let checks = checks.into_iter().map(|c| c.tokens);
@@ -87,7 +88,7 @@ fn lower_choice(
 
     let mut variants = TokenStream::new();
     let mut decode_arms = TokenStream::new();
-    let mut encode_arms = TokenStream::new();
+    let mut encode_arms: Vec<(Vec<TokenStream>, String, TokenStream)> = Vec::new();
     let mut which_arms = TokenStream::new();
     let mut end = End::default();
     let mut arm_tables: Vec<TokenStream> = Vec::new();
@@ -110,22 +111,29 @@ fn lower_choice(
 
     for arm in &c.arms {
         let variant = ident(&arm.name);
+        let reads = Reads::default();
         let Walked { base, binds, parse, build, bytes, table, rows, .. } =
-            walk_segments(&mut item, &arm.body, arm.body.len(), Own::Arm)?;
+            walk_segments(&mut item, &arm.body, arm.body.len(), Own::Arm(&reads))?;
 
-        let (decl, ctor, pat) = match binds.as_slice() {
+        let body = quote! { #base #bytes };
+        let read: Vec<&Bind> = binds.iter().filter(|b| reads.has(&b.name)).collect();
+        let (decl, ctor, pattern) = match binds.as_slice() {
             [] => (quote!(,), quote!(), quote!()),
-            [Bind { name, ty, value }] => (quote!((#ty),), quote!((#value)), quote!((#name))),
+            [Bind { name, ty, value }] => {
+                let pattern = if read.is_empty() { quote!((_)) } else { quote!((#name)) };
+                (quote!((#ty),), quote!((#value)), pattern)
+            }
             many => {
                 let decls = many.iter().map(|Bind { name, ty, .. }| quote!(#name: #ty,));
-                let ids = many.iter().map(|b| &b.name);
-                (quote!({ #(#decls)* },), quote!({ #build }), quote!({ #(#ids),* }))
+                let ids = read.iter().map(|b| &b.name);
+                let rest = (read.len() < many.len()).then(|| quote!(..));
+                (quote!({ #(#decls)* },), quote!({ #build }), quote!({ #(#ids,)* #rest }))
             }
         };
         let doc = doc_attr(&arm.doc);
         variants.extend(quote! { #doc #variant #decl });
 
-        let value = Literal::i64_unsuffixed(arm.value as i64);
+        let value = int(arm.value as i64);
         let name = arm.name.as_str();
         arm_rows.push(row::ArmDef {
             name: String::from(name),
@@ -137,16 +145,18 @@ fn lower_choice(
         });
         decode_arms.extend(quote! {
             #value => {
-                let mut __at = 0usize;
-                let mut __hi = 0usize;
                 #parse
-                #ok((Self::#variant #ctor, __hi))
+                #ok(Self::#variant #ctor)
             }
         });
-        encode_arms.extend(quote! {
-            #[allow(unused_variables)]
-            Self::#variant #pat => { #base #bytes }
-        });
+        // Arms that read the same names at the same types and write the same bytes are one arm.
+        let reads: String = read.iter().map(|b| format!("{}: {};", b.name, b.ty)).collect();
+        let pattern = quote!(Self::#variant #pattern);
+        let written = body.to_string();
+        match encode_arms.iter_mut().find(|arm| arm.1 == reads && arm.2.to_string() == written) {
+            Some((patterns, ..)) => patterns.push(pattern),
+            None => encode_arms.push((vec![pattern], reads, body)),
+        }
         which_arms.extend(quote! {
             Self::#variant { .. } => #some(#value),
         });
@@ -157,31 +167,17 @@ fn lower_choice(
     }
 
     let what = c.name.as_str();
-    let (decode_tail, encode_tail, which_tail) = if let Some(other_name) = c.other.as_deref() {
+    let (decode_tail, which_tail) = if let Some(other_name) = c.other.as_deref() {
         let other = ident(other_name);
         let (payload, row_span, span_def, decode) = match c.other_bytes {
             Some(n) => {
-                let len = Literal::usize_unsuffixed(n);
-                let bits = Literal::u64_unsuffixed(n as u64 * 8);
+                let len = int(n);
+                let bits = int(n as u64 * 8);
                 (
                     quote!([#u8; #len]),
                     row::Span::Fixed(n as u64 * 8),
                     quote!(#root::table::Span::Fixed(#bits)),
-                    quote! {
-                        _ => {
-                            let __raw: [#u8; #len] = __body
-                                .get(..#len)
-                                .and_then(|__s| {
-                                    <[#u8; #len]>::try_from(__s).ok()
-                                })
-                                .ok_or(#root::ParseError::Short {
-                                    need_bytes: #len,
-                                    got_bytes: __body.len(),
-                                    at: 0,
-                                })?;
-                            #ok((Self::#other(__raw), #len))
-                        }
-                    },
+                    quote! { _ => #ok(Self::#other(__r.array()?)), },
                 )
             }
             None => {
@@ -190,7 +186,7 @@ fn lower_choice(
                     quote!(#vec<#u8>),
                     row::Span::Fill { cap: None },
                     quote!(#root::table::Span::Fill { cap: ::core::option::Option::None }),
-                    quote! { _ => #ok((Self::#other(__body.to_vec()), __body.len())), },
+                    quote! { _ => #ok(Self::#other(__r.take(__r.remaining())?.to_vec())), },
                 )
             }
         };
@@ -216,17 +212,14 @@ fn lower_choice(
                     #root::table::SegmentDef::new(#other_name, #root::table::Start::At(0), #span_def, None, #none, &[]),
                 ]),
         });
-        (
-            decode,
-            quote! { Self::#other(__raw) => out.push(__raw)?, },
-            quote! { Self::#other(_) => #none, },
-        )
+        encode_arms.push((
+            vec![quote!(Self::#other(__raw))],
+            String::new(),
+            quote! { out.push(__raw)?; },
+        ));
+        (decode, quote! { Self::#other(_) => #none, })
     } else {
-        (
-            quote! { _ => #err(#root::ParseError::Malformed { field: #what, at: 0 }), },
-            quote!(),
-            quote!(),
-        )
+        (quote! { _ => #err(__r.malformed(#what)), }, quote!())
     };
 
     let per_arm: Vec<TokenStream> = arm_rows
@@ -253,19 +246,6 @@ fn lower_choice(
         Some(_) => quote!(),
         None => super::fixed_order(c.endian, body, root),
     };
-    let (parse_order, bytes_order) = (fixed(&decode_arms), fixed(&encode_arms));
-    let own = super::refuse::refusal(super::refuse::refuses_itself(&encode_arms), &item.via);
-    let consts = super::refuse::constants(
-        &own,
-        &item.links,
-        &end,
-        (&quote!(#name), &quote!(#root::Choice)),
-        owner,
-        root,
-    );
-    let (constants, fallible) = (consts.all(), consts.fallible);
-    let inherent =
-        super::inherent_encodes(&fallible, &quote!(#root::Choice), Some(!c.needs.is_empty()), root);
     let (ctx_decl, ctx_ty, params) = if c.needs.is_empty() {
         (quote!(), quote!(()), quote!())
     } else {
@@ -283,10 +263,26 @@ fn lower_choice(
             },
         )
     };
+    let encode_arms: TokenStream = encode_arms
+        .iter()
+        .map(|(patterns, _, body)| quote! { #(#patterns)|* => { #body } })
+        .collect();
+    let (parse_order, bytes_order) = (fixed(&decode_arms), fixed(&encode_arms));
+    let own = super::refuse::refusal(super::refuse::refuses_itself(&encode_arms), &item.via);
+    let consts = super::refuse::constants(
+        &own,
+        &item.links,
+        &end,
+        (&quote!(#name), &quote!(Self), &quote!(#root::Choice)),
+        owner,
+        root,
+    );
+    let (constants, fallible) = (consts.all(), consts.fallible);
+    let inherent =
+        super::inherent_encodes(&fallible, &quote!(#root::Choice), Some(!c.needs.is_empty()), root);
     let decode = quote! {
         #parse_order
         #too_deep
-        let __body = body;
         match discriminant {
             #decode_arms
             #decode_tail
@@ -296,7 +292,6 @@ fn lower_choice(
         #bytes_order
         match self {
             #encode_arms
-            #encode_tail
         }
         #ok(())
     };
@@ -307,7 +302,6 @@ fn lower_choice(
             param,
             decode,
             encode,
-            &quote!(#root::EncodeError),
             &quote!(#root::Choice),
             (quote!(discriminant: #i64,), quote!(discriminant,)),
             root,
@@ -315,12 +309,7 @@ fn lower_choice(
         _ => (decode, encode, quote!()),
     };
     let of = quote!(#root::Choice);
-    let decode_methods = super::decode_methods(
-        &of,
-        &decode,
-        (&quote!(discriminant: #i64,), &quote!(discriminant,)),
-        root,
-    );
+    let decode_methods = super::decode_methods(&decode, &quote!(discriminant: #i64,), root);
     let encode_methods = super::encode_methods(&of, &encode, &quote!(#root::EncodeError), root);
     let codec = quote! {
         #ctx_decl

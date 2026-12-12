@@ -2,8 +2,7 @@
 
 #![cfg(feature = "derive")]
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use layline_test_support::fixtures;
 
 use fixtures::{NavState, Sealed};
 use layline::{Dispatch, Fixed, Layout, Overflow};

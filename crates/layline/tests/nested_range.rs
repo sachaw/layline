@@ -5,8 +5,7 @@
 
 use layline::{Layout, Message, ParseError};
 
-#[path = "support/rng.rs"]
-mod rng;
+use layline_test_support::rng;
 
 /// A Kaitai-style flag byte whose spare bits must be zero.
 #[derive(Debug, Clone, PartialEq, Layout)]
