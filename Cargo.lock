@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "layline"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline-codegen",
  "layline-core",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "layline-codegen"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline",
  "layline-core",
@@ -28,14 +28,14 @@ dependencies = [
 
 [[package]]
 name = "layline-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "layline-derive"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline",
  "layline-codegen",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "layline-lint-corpus"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline",
  "layline-codegen",
@@ -57,14 +57,14 @@ dependencies = [
 
 [[package]]
 name = "layline-lint-corpus-models"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline-codegen",
 ]
 
 [[package]]
 name = "layline-lint-corpus-plain"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline-codegen",
  "prettyplease",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "layline-test-support"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "layline",
  "layline-codegen",
