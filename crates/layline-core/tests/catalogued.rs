@@ -15,7 +15,6 @@ impl FrameSpec for Catalogued {
     const CANDIDATE_LEN: usize = 1;
     const MAX_FRAME: usize = 64;
     const ON_CORRUPT: CorruptPolicy = CorruptPolicy::Resync;
-    const SCAN_PAST_INCOMPLETE: bool = true;
 
     fn candidate(bytes: &[u8]) -> bool {
         bytes[0] == 0xAA

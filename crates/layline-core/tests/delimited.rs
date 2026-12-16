@@ -14,7 +14,6 @@ impl FrameSpec for Nmea {
     const CANDIDATE_LEN: usize = 1;
     const MAX_FRAME: usize = MAX;
     const ON_CORRUPT: CorruptPolicy = CorruptPolicy::Resync;
-    const SCAN_PAST_INCOMPLETE: bool = true;
 
     fn frame_len(_header: &[u8]) -> Option<usize> {
         unreachable!(

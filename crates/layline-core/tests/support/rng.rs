@@ -35,22 +35,17 @@ macro_rules! chunked_feed {
         let mut offset = 0;
         while offset < $stream.len() {
             let chunk = ($rng.below(17) + 1).min($stream.len() - offset);
-            let mut given = 0;
-            while given < chunk {
-                let taken = $decoder.push(&$stream[offset + given..offset + chunk]);
-                given += taken;
-                while let Some(frame) = $decoder.pop() {
-                    collected.push((frame.body.to_vec(), frame.integrity));
-                }
-                if taken == 0 {
-                    break;
-                }
-            }
+            $decoder.feed(&$stream[offset..offset + chunk], |frame| {
+                collected.push((frame.body.to_vec(), frame.integrity));
+            });
             offset += chunk;
         }
-        while let Some(frame) = $decoder.pop() {
-            collected.push((frame.body.to_vec(), frame.integrity));
+        while $decoder.skip_incomplete() {
+            while let Some(frame) = $decoder.pop() {
+                collected.push((frame.body.to_vec(), frame.integrity));
+            }
         }
+        assert_eq!($decoder.stats().bytes_refused, 0);
         collected
     }};
 }

@@ -41,7 +41,6 @@ impl FrameSpec for SynclessLrc {
     const HEADER_LEN: usize = 5;
     const MAX_FRAME: usize = 5 + 255;
     const ON_CORRUPT: CorruptPolicy = CorruptPolicy::Resync;
-    const SCAN_PAST_INCOMPLETE: bool = true;
 
     fn candidate(bytes: &[u8]) -> bool {
         bytes[0] == <Lrc8 as Checksum>::compute(&bytes[1..5])
@@ -86,7 +85,7 @@ fn encode_parse_identity() {
 }
 
 #[test]
-fn a_lure_costs_neither_data_nor_latency() {
+fn a_lure_costs_no_data() {
     let real1 = encode(28, &[0xAA; 7]);
     let real2 = encode(29, &[0xBB; 35]);
     let mut lure = vec![0, 20, 40, 0x12, 0x34];
@@ -141,7 +140,7 @@ fn frames_are_recovered_from_noise_and_arbitrary_chunking() {
 }
 
 #[test]
-fn a_noise_candidate_cannot_stall_a_complete_frame_behind_it() {
+fn a_stalled_noise_candidate_is_skipped_on_request() {
     let real = encode(28, &[0xAA; 7]);
     let mut lure = vec![0, 20, 40, 0x12, 0x34];
     lure[0] = <Lrc8 as Checksum>::compute(&lure[1..5]);
@@ -151,7 +150,9 @@ fn a_noise_candidate_cannot_stall_a_complete_frame_behind_it() {
 
     let mut decoder: Decoder<SynclessLrc, 260> = Decoder::new();
     decoder.push(&stream);
-    let popped = decoder.pop().expect("the real frame, without waiting");
+    assert!(decoder.pop().is_none(), "the lure waits for its 45 bytes");
+    assert!(decoder.skip_incomplete());
+    let popped = decoder.pop().expect("the real frame");
     assert_eq!(popped.body, &[0xAA; 7]);
     assert_eq!(popped.integrity, Integrity::Verified);
     assert_eq!(popped.frame[1], 28);

@@ -29,7 +29,13 @@ pub enum Measure {
 /// Implement either [`frame_len`](Self::frame_len), for a length in a fixed-size header, or
 /// [`measure`](Self::measure), for a format that must be read to find its end.
 ///
-/// [`Decoder::new`] fails to compile unless `1 <= CANDIDATE_LEN <= HEADER_LEN <= MAX_FRAME`.
+/// [`Decoder::new`] fails to compile unless
+/// `1 <= CANDIDATE_LEN <= HEADER_LEN <= MIN_FRAME <= MAX_FRAME <= N`.
+///
+/// Framing is deterministic: a candidate that is incomplete waits for its remaining bytes, so the
+/// frames a stream yields do not depend on how it was split into [`Decoder::push`] calls.
+/// A candidate is skipped before it completes only when it can never complete, and on
+/// [`Decoder::skip_incomplete`].
 pub trait FrameSpec {
     /// Bytes [`candidate`](Self::candidate) needs, such as the magic or a checked header.
     const CANDIDATE_LEN: usize;
@@ -37,17 +43,20 @@ pub trait FrameSpec {
     /// Bytes [`frame_len`](Self::frame_len) needs.
     const HEADER_LEN: usize = Self::CANDIDATE_LEN;
 
+    /// The smallest frame this protocol can send.
+    const MIN_FRAME: usize = Self::HEADER_LEN;
+
     /// The largest frame this protocol can send.
     const MAX_FRAME: usize;
 
     /// What happens to a frame that fails [`verify`](Self::verify).
     const ON_CORRUPT: CorruptPolicy;
 
-    /// When a candidate frame is incomplete, look further on for a complete, verified frame.
+    /// Ignored since 0.8.2.
     ///
-    /// Without a sync word, false candidates are common: an 8-bit LRC passes one position in 256.
-    /// The scan calls [`measure`](Self::measure) at each candidate, so make
-    /// [`candidate`](Self::candidate) as strict as possible.
+    /// Scanning past an incomplete candidate made the frames depend on read boundaries.
+    /// Call [`Decoder::skip_incomplete`] after a read timeout instead.
+    #[deprecated(since = "0.8.2", note = "ignored: framing waits for an incomplete candidate")]
     const SCAN_PAST_INCOMPLETE: bool = false;
 
     /// Whether a frame may start at `bytes[0]`. `bytes` has at least
@@ -111,7 +120,7 @@ pub enum Integrity {
 pub enum DesyncCause {
     /// No frame start in the scanned bytes.
     NoCandidate,
-    /// A rejected header, a frame shorter than [`HEADER_LEN`](FrameSpec::HEADER_LEN), or a body
+    /// A rejected header, a frame shorter than [`MIN_FRAME`](FrameSpec::MIN_FRAME), or a body
     /// range outside the frame.
     BadHeader,
     /// A complete frame failed verification under [`CorruptPolicy::Resync`].
@@ -188,26 +197,16 @@ pub fn parse<S: FrameSpec>(buf: &[u8]) -> Parsed {
             return Parsed::Desync { discard: 1, cause: DesyncCause::Unbounded };
         }
         Measure::More(need) => {
-            if S::SCAN_PAST_INCOMPLETE
-                && let Some(at) = complete_frame_beyond::<S>(buf)
-            {
-                return Parsed::Desync { discard: at, cause: DesyncCause::NoCandidate };
-            }
             return Parsed::Incomplete { need: need.max(1) };
         }
     };
     if total > S::MAX_FRAME {
         return Parsed::Desync { discard: 1, cause: DesyncCause::TooLarge };
     }
-    if total < S::HEADER_LEN {
+    if total < S::MIN_FRAME {
         return Parsed::Desync { discard: 1, cause: DesyncCause::BadHeader };
     }
     if buf.len() < total {
-        if S::SCAN_PAST_INCOMPLETE
-            && let Some(at) = complete_frame_beyond::<S>(buf)
-        {
-            return Parsed::Desync { discard: at, cause: DesyncCause::NoCandidate };
-        }
         return Parsed::Incomplete { need: total - buf.len() };
     }
 
@@ -228,23 +227,6 @@ pub fn parse<S: FrameSpec>(buf: &[u8]) -> Parsed {
     }
 }
 
-fn complete_frame_beyond<S: FrameSpec>(buf: &[u8]) -> Option<usize> {
-    let mut i = 1;
-    // Bound by `CANDIDATE_LEN`, not `HEADER_LEN`: `measure` asks for any further bytes itself.
-    while i + S::CANDIDATE_LEN <= buf.len() {
-        if S::candidate(&buf[i..])
-            && let Measure::Frame(total) = S::measure(&buf[i..])
-            && (S::HEADER_LEN..=S::MAX_FRAME).contains(&total)
-            && i + total <= buf.len()
-            && S::verify(&buf[i..i + total])
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Link statistics since a [`Decoder`] was created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -256,12 +238,14 @@ pub struct Stats {
     /// Failed verifications, under either [`CorruptPolicy`].
     pub checksum_errors: u64,
     /// Bytes passed to [`Decoder::push`] that did not fit.
+    ///
+    /// [`Decoder::feed`] never refuses a byte.
     pub bytes_refused: u64,
     /// Frames the spec could not measure: [`Measure::Unmeasurable`].
     pub unmeasurable: u64,
 }
 
-/// A frame returned by [`Decoder::pop`], borrowed from the decoder's buffer.
+/// A frame returned by [`Decoder::pop`] or [`Decoder::feed`], borrowed from the decoder's buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Popped<'a> {
     /// The whole frame, header included.
@@ -325,9 +309,10 @@ impl<S: FrameSpec, const N: usize> Decoder<S, N> {
                 "a FrameSpec's CANDIDATE_LEN exceeds its HEADER_LEN"
             );
             assert!(
-                S::HEADER_LEN <= S::MAX_FRAME,
-                "a FrameSpec's HEADER_LEN exceeds its MAX_FRAME"
+                S::HEADER_LEN <= S::MIN_FRAME,
+                "a FrameSpec's HEADER_LEN exceeds its MIN_FRAME"
             );
+            assert!(S::MIN_FRAME <= S::MAX_FRAME, "a FrameSpec's MIN_FRAME exceeds its MAX_FRAME");
             assert!(
                 S::MAX_FRAME <= N,
                 "the decoder's buffer is smaller than the protocol's largest frame"
@@ -353,12 +338,48 @@ impl<S: FrameSpec, const N: usize> Decoder<S, N> {
 
     /// Append as many bytes as fit, and return how many were taken.
     pub fn push(&mut self, bytes: &[u8]) -> usize {
+        let take = self.fill(bytes);
+        self.stats.bytes_refused =
+            self.stats.bytes_refused.saturating_add((bytes.len() - take) as u64);
+        take
+    }
+
+    /// Push all of `bytes`, passing each frame to `f` as it completes.
+    ///
+    /// Frames already buffered are passed first.
+    pub fn feed(&mut self, mut bytes: &[u8], mut f: impl FnMut(Popped<'_>)) {
+        loop {
+            let take = self.fill(bytes);
+            bytes = &bytes[take..];
+            while let Some(popped) = self.pop() {
+                f(popped);
+            }
+            if bytes.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Discard the first byte of an incomplete frame, and return whether there was one.
+    ///
+    /// Call it when a frame stops arriving, such as after a read timeout or at the end of a stream.
+    /// The next [`pop`](Self::pop) resynchronises past the rest.
+    pub fn skip_incomplete(&mut self) -> bool {
+        self.release();
+        if self.len == 0 || !matches!(parse::<S>(&self.buf[..self.len]), Parsed::Incomplete { .. })
+        {
+            return false;
+        }
+        self.stats.bytes_discarded = self.stats.bytes_discarded.saturating_add(1);
+        self.consume(1);
+        true
+    }
+
+    fn fill(&mut self, bytes: &[u8]) -> usize {
         self.release();
         let take = (N - self.len).min(bytes.len());
         self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
         self.len += take;
-        self.stats.bytes_refused =
-            self.stats.bytes_refused.saturating_add((bytes.len() - take) as u64);
         take
     }
 
@@ -511,7 +532,6 @@ mod tests {
         const HEADER_LEN: usize = 3;
         const MAX_FRAME: usize = 16;
         const ON_CORRUPT: CorruptPolicy = CorruptPolicy::Resync;
-        const SCAN_PAST_INCOMPLETE: bool = true;
 
         fn candidate(bytes: &[u8]) -> bool {
             bytes[0] == 0xAA
@@ -538,6 +558,46 @@ mod tests {
         assert_eq!(d.pop().expect("the second candidate is a frame").frame, &[0xAA, 3, 0]);
 
         assert_eq!(parse::<Headed>(&[0xAA, 10, 0, 0xAA, 0, 0]), Parsed::Incomplete { need: 4 });
+    }
+
+    #[test]
+    fn frames_do_not_depend_on_read_boundaries() {
+        let outer = [0xAA, 6, 0xAA, 3, 7, 0];
+        for chunk in [1, outer.len()] {
+            let mut d = Decoder::<Stated, 8>::new();
+            let mut lens = [0; 4];
+            let mut n = 0;
+            for part in outer.chunks(chunk) {
+                d.feed(part, |p| {
+                    lens[n] = p.frame.len();
+                    n += 1;
+                });
+            }
+            assert_eq!(lens[..n], [6], "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn feed_never_refuses() {
+        let mut stream = [0; 150];
+        for frame in stream.chunks_mut(3) {
+            frame.copy_from_slice(&[0xAA, 3, 7]);
+        }
+        let mut d = Decoder::<Stated, 8>::new();
+        let mut frames = 0;
+        d.feed(&stream, |_| frames += 1);
+        assert_eq!(frames, 50);
+        assert_eq!(d.stats().bytes_refused, 0);
+    }
+
+    #[test]
+    fn skip_incomplete_resyncs_past_a_stalled_frame() {
+        let mut d = Decoder::<Stated, 8>::new();
+        d.push(&[0xAA, 8, 0xAA, 3, 7]);
+        assert!(d.pop().is_none());
+        assert!(d.skip_incomplete());
+        assert_eq!(d.pop().expect("the frame behind").frame, [0xAA, 3, 7]);
+        assert!(!d.skip_incomplete());
     }
 
     #[test]
