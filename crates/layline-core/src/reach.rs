@@ -14,7 +14,7 @@
 //! cycle that nothing on it breaks is closed, and a cycle that only holds itself refuses nothing
 //! it does not.
 
-use core::sync::atomic::AtomicBool;
+use core::cell::UnsafeCell;
 
 /// One type's part of the graph: what it decides alone, and the types it defers to.
 pub struct Node {
@@ -36,14 +36,18 @@ pub struct Node {
 ///
 /// Nothing writes it. It is here for its type, which the compiler does not freeze.
 pub struct Unfrozen {
-    _unwritten: AtomicBool,
+    _unwritten: UnsafeCell<()>,
 }
+
+// SAFETY: the cell is private, holds nothing, and nothing reads or writes it.
+#[allow(unsafe_code)]
+unsafe impl Sync for Unfrozen {}
 
 impl Unfrozen {
     /// The only value.
     #[must_use]
     pub const fn new() -> Self {
-        Self { _unwritten: AtomicBool::new(false) }
+        Self { _unwritten: UnsafeCell::new(()) }
     }
 }
 
